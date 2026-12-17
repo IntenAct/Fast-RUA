@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+export PYTHONPATH="$PWD/harness/src" OPENBLAS_NUM_THREADS=1
+if [[ -f harness/config/piper.sam3.local.sh ]]; then
+  # shellcheck disable=SC1091
+  source harness/config/piper.sam3.local.sh
+fi
+exec "${piper_venv:-$PWD/.venv-piper}/bin/python" -u -m rua_harness.real.piper.web "$@"

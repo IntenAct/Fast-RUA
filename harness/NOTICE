@@ -85,3 +85,14 @@ URAI (Apache License 2.0, Copyright 2026 Hexafuture Inc. and the URAI authors,
 
 SAM3 (Meta) runs as a separate local service (services/sam3_server.py); its code and weights are
 not part of this repository.
+
+Fast-RUA piper web console
+  - piper-ui/src/scene.ts adapts ikScene.ts from PEAR's station GUI and adds TCP
+    paths and support for the Fast-RUA feedback format. Copyright contributors
+    to the PEAR project. Apache License 2.0 (https://github.com/mit-han-lab/pear).
+  - piper-ui/public/model/piper.00 through piper.03 concatenate to the original
+    articulated model from PEAR, converted from the AgileX agx_arm_urdf URDF,
+    gripper xacro and COLLADA meshes (https://github.com/agilexrobotics/agx_arm_urdf).
+    Copyright (c) 2026 aalicecc. The MIT license is included in
+    src/rua_harness/real/piper/description/LICENSE.
+  - Bundled frontend library notices are in piper-ui/THIRD_PARTY_LICENSES.txt.

@@ -1,0 +1,3 @@
+# Compiled Vite chunks contain minified libraries and embedded shader sources.
+dist/assets/* -diff linguist-generated=true
+public/model/* binary

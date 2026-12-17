@@ -5,7 +5,7 @@ Welcome to the **Fast-RUA** documentation.
 - **[Installation](getting_started/installation.md)**: Environment setup for the 3D perception & control harness (`harness/`), SFT (`sft/`), online GRPO RL (`rl/` + `src/fast_rua/`), and local vLLM / optional DFlash2 serving (`serving/`).
 - **[Quick Start](getting_started/quickstart.md)**: End-to-end walkthrough from starting SAM3 and running SFT + VQA co-training, to online LIBERO GRPO RL, local serving, and zero-shot RoboLab / real-robot FR3 evaluation.
 - **[Real-Robot Deployment (Franka FR3)](real_robot.md)**: Physical FR3 + Robotiq 2F-85 deployment guide, `Fast-RUA-27B-Real` custom SFT simulation environments (11 task families), and the 7 paper real-world task skills.
-- **[AgileX piper 双臂部署](piper.md)** covers setup, offline tests, RGB-D calibration, local and remote inference, and operator controls.
+- **[AgileX piper 双臂部署](piper.md)** covers the [LAN control console](piper.md#局域网真机工作台), setup, RGB-D calibration, and local and remote inference.
 - **[Adapting to a New Physical Robot](real_robot_adaptation.md)**: Guide to porting Fast-RUA to other single- or dual-arm robots (camera calibration first, starting with `4B`/`9B` on simple PnP, keeping the core harness intact, and using an AI coding agent to build an isolated adapter).
 
 ## Module Guides

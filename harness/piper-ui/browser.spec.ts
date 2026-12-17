@@ -1,0 +1,63 @@
+import {test, expect} from '@playwright/test';
+test('login, services, saved settings and real three.js scene from recorded feedback', async ({
+  page,
+  context,
+}, testInfo) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  page.on('console', (e) => {
+    if (e.type() === 'error') console.log(e.text());
+  });
+  await page.goto('/');
+  await page.locator('input[type=password]').fill('browser-test-only');
+  const button = (name: string) => page.getByRole('button', {name, exact: true});
+  await button('登录工作台').click();
+  await expect(button('连接设备')).toBeVisible();
+  await expect(button('使能双臂')).toBeDisabled();
+  await page.screenshot({path: testInfo.outputPath('station.png'), fullPage: true});
+  const other = await context.newPage();
+  await other.goto('/');
+  await expect(other.getByText(/确认没有其他控制页面/)).toBeVisible();
+  await other.close();
+  await button('停止运动').click();
+  await expect(page.getByText(/停止请求已发送/)).toBeVisible();
+  await button('连接设备').click();
+  await expect(page.getByText('只读预览')).toBeVisible();
+  await expect
+    .poll(() =>
+      page
+        .locator('.camera img')
+        .evaluateAll((images) => images.filter((i) => (i as HTMLImageElement).naturalWidth > 0).length),
+    )
+    .toBe(3);
+  await button('使能双臂').click();
+  await button('确认使能双臂').click();
+  await expect(page.getByText('已使能 · 保持姿态')).toBeVisible();
+  await button('回零预检').click();
+  await page.getByRole('button', {name: /确认机械回零 ·/}).click();
+  await expect(page.getByText(/将先打开双爪/)).toBeVisible();
+  await button('取消').click();
+  await button('释放控制').first().click();
+  await button('确认释放控制').click();
+  await expect(button('连接设备')).toBeVisible();
+  await button('服务管理').click();
+  await expect(page.getByText('vLLM', {exact: true})).toBeVisible();
+  await button('系统设置').click();
+  await page.getByLabel('最大步数').fill('123');
+  await button('保存配置').click();
+  await expect(page.getByText('配置已保存')).toBeVisible();
+  await page.reload();
+  await button('系统设置').click();
+  await expect(page.getByLabel('最大步数')).toHaveValue('123');
+  await button('历史记录').click();
+  await page.getByText('轨迹检查').click();
+  await expect(page.locator('canvas')).toBeVisible();
+  await expect(page.locator('[data-side=left]')).toHaveAttribute('style', /left:/, {timeout: 10000});
+  await button('播放').click();
+  await expect(page.getByText('1.1 s', {exact: false})).toBeVisible();
+  await page.screenshot({path: testInfo.outputPath('scene.png')});
+  await page.setViewportSize({width: 390, height: 844});
+  await button('工作台').click();
+  await expect.poll(() => page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+  expect(errors).toEqual([]);
+});
