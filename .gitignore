@@ -25,3 +25,7 @@ harness/config/piper.calibration.local.json
 harness/config/piper.settings.local.json
 harness/config/piper.sam3.local.sh
 harness/config/wrist-optical-estimates.json
+harness/config/piper.web.local.json
+harness/config/.piper-web/
+harness/piper-ui/node_modules/
+harness/piper-ui/test-results/

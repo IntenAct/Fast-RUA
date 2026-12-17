@@ -1,0 +1,187 @@
+"""Exercise the station offline, including real planning and the normal Python kernel."""
+
+import asyncio
+import queue
+import threading
+import time
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+
+import numpy as np
+import pytest
+from aiohttp import web
+
+from rua_harness.real.piper import cameras
+from rua_harness.real.piper.web import robot, server, services, settings
+
+
+@pytest.fixture
+def config(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "CONFIG", tmp_path / "settings.json")
+    monkeypatch.setattr(settings, "PRIVATE", tmp_path / "secrets")
+    monkeypatch.setattr(settings, "RUNS", tmp_path / "runs")
+    return settings.defaults() | {"sam3": False}
+
+
+def test_private_configuration(config):
+    settings.set_password("long-password")
+    assert settings.valid_password("long-password") and not settings.valid_password("incorrect")
+    config.update(mode="remote", remote="https://inference.local/v1")
+    settings.save(config, "example-secret")
+    assert settings.load() == config
+    assert "example-secret" not in settings.CONFIG.read_text()
+    assert settings.key_path(config).stat().st_mode & 0o077 == 0
+    assert settings.episode_options(config)["api_key_file"]
+    assert not settings.episode_options(config | {"remote": "https://different.local/v1"})["api_key_file"]
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"gpus": "0,0"},
+        {"steps": 0},
+        {"mode": "mock"},
+        {"vllm_port": 18801},
+        {"results": "../outside"},
+        {"remote": "file:///tmp/key"},
+        {"temperature": float("nan")},
+        {"upstream": "http://pw@example.com"},
+    ],
+)
+def test_invalid_settings_do_not_replace_saved(config, bad):
+    settings.save(config)
+    with pytest.raises(ValueError):
+        settings.save(config | bad)
+    assert settings.load() == config
+
+
+def test_services_owned_and_external(config, monkeypatch):
+    async def run():
+        s = services.Services(None)
+        monkeypatch.setattr(services, "probe", AsyncMock(return_value=True))
+        await s.run("all", "start", config)
+        assert s.state(config)["gateway"]["ready"] and not s.processes
+        kill = Mock()
+        monkeypatch.setattr(services.os, "killpg", kill)
+        await s.close()
+        kill.assert_not_called()
+        s.processes["gateway"] = SimpleNamespace(pid=123, returncode=None, wait=AsyncMock())
+        s.running["gateway"] = config.copy()
+        s.health["gateway"] = True
+        assert not s.state(config)["gateway"]["ready"]
+        assert s.state(config | {"gateway_port": 22442})["gateway"]["pending"]
+        await s.close()
+        kill.assert_called_once_with(123, services.signal.SIGTERM)
+
+    asyncio.run(run())
+
+
+def test_service_failure(config, monkeypatch):
+    s = services.Services(None)
+    monkeypatch.setattr(services, "probe", AsyncMock(return_value=False))
+    monkeypatch.setattr(services, "port_busy", lambda p: True)
+    asyncio.run(s.run("all", "start", config))
+    assert "端口" in s.errors["vllm"] and not s.processes and not s.jobs
+
+
+def test_authenticated_single_page_and_stop(config):
+    c = server.Console()
+    c.robot = SimpleNamespace(
+        heartbeat=SimpleNamespace(value=time.monotonic()), pending="task", cancel=threading.Event()
+    )
+    c.session, c.token = "session", "control"
+    r = SimpleNamespace(
+        path="/api/service", method="POST", headers={"Origin": "https://station"}, host="station", cookies={}
+    )
+    with pytest.raises(web.HTTPUnauthorized):
+        asyncio.run(c.auth(r, c.write))
+    r.cookies[server.COOKIE] = "session"
+    with pytest.raises(web.HTTPConflict):
+        asyncio.run(c.auth(r, c.write))
+    r.headers["X-Station"] = "control"
+    r.match_info = {"what": "service"}
+    r.json = AsyncMock(return_value={})
+    assert asyncio.run(c.auth(r, c.write)).status == 400
+    r.path = "/api/stop"
+    r.headers.pop("X-Station")
+    assert asyncio.run(c.auth(r, c.stop)).status == 200 and c.robot.cancel.is_set()
+    r.headers["Origin"] = "https://other"
+    with pytest.raises(web.HTTPForbidden):
+        asyncio.run(c.auth(r, c.stop))
+
+
+@pytest.fixture
+def station():
+    st = robot.Station(SimpleNamespace(value=time.monotonic()), threading.Event(), queue.Queue(), queue.Queue())
+    st.config = robot.load_config(mock=True)
+    st.planner = robot.Planner(st.config)
+    st.hw = st.bus.enter_context(robot.connected(st.config))
+    st.last_frame = time.monotonic()
+    st.cameras = cameras.SimulatedCameras(st.config, st.planner.kin, None)
+    st.cameras.check_intrinsics = lambda: None
+    st.preview_thread = Mock()
+    try:
+        yield st
+    finally:
+        st.release()
+
+
+def test_no_simulated_site_on_web(station, monkeypatch):
+    station.release()
+    monkeypatch.setattr(robot, "load_config", lambda: station.config)
+    assert "socketcan" in station.execute("connect", {})["error"]
+
+
+def test_station_home_preview_only_once_and_heartbeat(station):
+    st = station
+    assert st.execute("enable", {})["error"] == ""
+    result = st.execute("preview_home", {})
+    assert not result["error"]
+    plan = result["result"]
+    for side in robot.LAYOUT.arms:
+        arm = plan["arms"][side]["solution"]
+        np.testing.assert_allclose(arm["tcp"], st.planner.kin.fk_rua_pose(side, (0,) * 6))
+        assert plan["paths"][side][-1] == np.asarray(arm["tcp"])[:3, 3].tolist()
+    assert st.execute("home", {"id": "wrong"})["error"]
+    assert st.execute("home", {"id": plan["id"]})["report"]["confirmed"]
+    assert st.execute("home", {"id": plan["id"]})["error"]
+    st.heartbeat.value -= 4
+    assert st.execute("preview_home", {})["error"]
+    assert st.cancelled()
+
+
+def test_expired_heartbeat_brakes_a_move(station):
+    st = station
+    assert not st.execute("enable", {})["error"]
+    _, start = st.controller.snapshot()
+    target = st.planner.pose("left", start)
+    target[2, 3] += 0.03
+    plan = st.planner.plan_goto("left", start, target)
+    t = threading.Timer(0.25, lambda: setattr(st.heartbeat, "value", 0))
+    t.start()
+    try:
+        with pytest.raises(robot.Cancelled):
+            st.controller.execute(plan)
+    finally:
+        t.join()
+    assert st.controller.stop_owned_execution()["confirmed"]
+    assert st.controller.snapshot()[1] != plan.goal
+
+
+def test_station_retains_control_across_episodes(station, config, monkeypatch, tmp_path):
+    st = station
+    assert not st.execute("enable", {})["error"]
+    controller = st.controller
+    script = tmp_path / "commands.py"
+    script.write_text("print(robot.state())\n")
+    monkeypatch.setattr(robot, "episode_options", lambda c: settings.episode_options(c) | {"script": str(script)})
+    for i in range(2):
+        st.last_frame = st.heartbeat.value = time.monotonic()
+        out = st.execute("task", dict(task=f"test {i}", config=config))
+        assert not out["error"], out
+        assert st.controller is controller and controller.snapshot()
+        record = server.detail(server.folder(config, st.run), True)
+        assert record["end"] == "finish" and record["cells"] and record["images"]
+        assert record["instruction"] == f"test {i}"
+    assert st.execute("release", {})["error"] == ""
+    assert not st.controller and not st.hw

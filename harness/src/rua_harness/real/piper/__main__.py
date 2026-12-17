@@ -118,6 +118,20 @@ def diagnostics(config, query=False):
     return info
 
 
+def home_plans(loop, planner):
+    states, start = loop.snapshot()
+    zeros = ((0.0,) * 6 + (1.0,)) * 2
+    # Check the complete return before moving either gripper.
+    planned = list(start)
+    opens = []
+    for side in LAYOUT.arms:
+        part = planner.plan_gripper(side, planned, 1.0, states[side].position[6])
+        opens.append(part)
+        planned = part.goal
+    home = planner.plan_home("both", planned, zeros)
+    return [*opens, home]
+
+
 def maintenance(config, recovery):
     config.require_commissioned()
     planner = Planner(config)
@@ -127,18 +141,9 @@ def maintenance(config, recovery):
                 return recover_rest(hw, recovery, planner.checker, lambda: check_stop(stop))
         loop = enable(hw, planner, stop)
         with closing(loop.start()):
-            states, start = loop.snapshot()
-            zeros = ((0.0,) * 6 + (1.0,)) * 2
-            # Check the complete return before moving either gripper.
-            planned = list(start)
-            opens = []
-            for side in LAYOUT.arms:
-                part = planner.plan_gripper(side, planned, 1.0, states[side].position[6])
-                opens.append(part)
-                planned = part.goal
-            home = planner.plan_home("both", planned, zeros)
+            plans = home_plans(loop, planner)
             with stop.defer():
-                for plan in [*opens, home]:
+                for plan in plans:
                     loop.execute(plan)
             return {"home": "completed", "grippers": "open"}
 
