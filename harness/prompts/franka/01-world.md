@@ -11,7 +11,7 @@ the base X axis. robot.goto commands the controller's EE, NOT an assumed fingert
 or grasp centre. The current F_T_EE is in robot.state(). No gripper TCP calibration
 has been supplied. Do not use a visible surface coordinate as a gripper target
 without establishing that offset. rpy_deg means extrinsic Euler xyz in degrees,
-R = Rz(yaw) Ry(pitch) Rx(roll); it is NOT the PiPER-X pitch/yaw/roll convention.
+R = Rz(yaw) Ry(pitch) Rx(roll); it is NOT the piper-X pitch/yaw/roll convention.
 
 robot.goto(xyz=..., by=..., rpy_deg=..., duration=..., dry_run=True) accepts xyz OR
 by, not both. A dry run checks the existing controller's bounded spline only.

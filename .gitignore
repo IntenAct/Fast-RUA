@@ -5,6 +5,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 .venv/
+.venv-serving/
 .venvs/
 work/
 runs/
@@ -18,3 +19,9 @@ datasets/
 *.bin
 *.mp4
 .DS_Store
+.venv-piper/
+harness/config/piper.local.yaml
+harness/config/piper.calibration.local.json
+harness/config/piper.settings.local.json
+harness/config/piper.sam3.local.sh
+harness/config/wrist-optical-estimates.json

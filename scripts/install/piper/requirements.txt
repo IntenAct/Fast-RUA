@@ -1,0 +1,18 @@
+# Python 3.12. cmeel-boost 1.87 requires NumPy 2.2.
+numpy==2.2.6
+opencv-python-headless==4.13.0.92
+pillow>=12.3
+httpx==0.28.1
+PyYAML==6.0.3
+pytest==9.1.1
+pin==3.4.0
+coal-library==3.0.1
+cmeel-urdfdom==4.0.1
+cmeel-tinyxml2==10.0.0
+eigenpy==3.10.3
+ruckig==0.15.3
+scipy>=1.14
+pyrealsense2
+python-can==4.5.0
+setuptools==81.0.0
+wheel

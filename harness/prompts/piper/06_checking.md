@@ -1,0 +1,5 @@
+# 6. Checking
+
+Keep analysis to one to five sentences about the observation, next action and how to verify it. Inspect `Move.ok`, `.moved`, `.at`, `.angles`, `.notes` and `.steps_left`. A refused motion skips the rest of the cell. Never retry a fault. A dry run spends no steps. `Grip.width_m` is measured; `.holding` is inferred and may be `None`. Resistance can also come from an obstruction. Verify the object in the wrist view and again after lifting or releasing. Report uncertainty honestly.
+
+Choose exactly one top-level tool per reply. If a Python result verifies the requested final state, your very next reply must call the native `finish` tool with only `status` (`"done"`, or `"stuck"` / `"keep_partial"` / `"no_budget"`) and `summary` (a brief factual summary of what you verified). Leave the verified pose untouched, and only call `robot.home()` if the task asks for a return. Assigning a variable named `finish` or printing a dictionary in Python cannot end the episode. Only the `python` tool accepts the `code` parameter.

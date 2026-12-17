@@ -1,0 +1,48 @@
+diff --git a/pyAgxArm/protocols/can_protocol/drivers/piper/default/driver.py b/pyAgxArm/protocols/can_protocol/drivers/piper/default/driver.py
+--- a/pyAgxArm/protocols/can_protocol/drivers/piper/default/driver.py
++++ b/pyAgxArm/protocols/can_protocol/drivers/piper/default/driver.py
+@@ -725,7 +725,6 @@
+         def is_ready() -> bool:
+             if (getattr(self._parser, "firmware_info", None) is not None
+                 and len(self._parser.firmware_info.msg.data_seg) >= 3
+-                and (self._parser.firmware_info.msg.data_seg[0:3] != bytearray(b'H-V')
+-                     or self.get_fps() <= 0)):
++                and self._parser.firmware_info.msg.data_seg[0:3] != bytearray(b'H-V')):
+                 self._parser.firmware_info.msg.clear()
+                 return False
+diff --git a/pyAgxArm/protocols/can_protocol/drivers/core/table_driven.py b/pyAgxArm/protocols/can_protocol/drivers/core/table_driven.py
+--- a/pyAgxArm/protocols/can_protocol/drivers/core/table_driven.py
++++ b/pyAgxArm/protocols/can_protocol/drivers/core/table_driven.py
+@@ -26,6 +26,14 @@
+       - encoder 只负责把 msg 打包成 data（8 bytes list[int] / bytearray）
+     """
+
++    # Publish complete feedback samples at once. Other messages may use
++    # multi-frame accumulators, in particular the firmware response.
++    SNAPSHOT_FIELDS = frozenset({
++        "joint_12", "joint_34", "joint_56", "gripper", "arm_status",
++        *(f"motor_state_{i}" for i in range(1, 7)),
++        *(f"driver_state_{i}" for i in range(1, 7)),
++    })
++
+     _rx_map: Dict[int, RxSpec]
+     _tx_map: Dict[str, TxSpec]
+
+@@ -52,6 +60,17 @@
+             return None
+
+         attr_name, msg_cls, decoder = spec
++        if attr_name in self.SNAPSHOT_FIELDS:
++            msg = msg_cls()
++            decoder(msg, rx_can_frame.data)
++            kind = getattr(msg_cls, "type_", msg_cls.__name__)
++            if getattr(self, attr_name, None) is None:
++                self._fps_manager.add_variable(kind)
++            self._fps_manager.increment(kind)
++            sample = MessageAbstract(kind, msg, timestamp=rx_can_frame.timestamp)
++            setattr(self, attr_name, sample)
++            return sample
++
+         cached = self._get_or_create_cached_msg(attr_name=attr_name, msg_cls=msg_cls)
+         decoder(cached.msg, rx_can_frame.data)
+         cached.timestamp = rx_can_frame.timestamp

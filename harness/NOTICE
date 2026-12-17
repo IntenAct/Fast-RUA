@@ -77,5 +77,11 @@ RPent (Apache License 2.0)
     (robots/robotwin/eval/demo_randomized.json at commit 886b3b2: 50 tasks, five checked seeds
     each, with their instructions), which gives the task list and a check of the seed scan.
 
+URAI (Apache License 2.0, Copyright 2026 Hexafuture Inc. and the URAI authors,
+  https://github.com/HexaFuture/URAI)
+  - src/rua_harness/real/piper/capsules.py adapts the ray-capsule intersection and pixel
+    windows from URAI's urai/robot/scene.py via Fast-RUA's former real/urai/capsules.py.
+    The functions use public names and capsules omit colour.
+
 SAM3 (Meta) runs as a separate local service (services/sam3_server.py); its code and weights are
 not part of this repository.

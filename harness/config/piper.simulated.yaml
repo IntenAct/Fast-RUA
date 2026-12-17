@@ -1,0 +1,25 @@
+backend: simulated
+arms:
+  left: {channel: sim_left}
+  right: {channel: sim_right}
+geometry:
+  base_spacing_m: 0.618
+  workspace_z_min_m: -0.010
+  workspace_bounds_m: [[-0.2, 0.85], [-0.85, 0.85], [-0.01, 0.9]]
+  collision_margin_m: 0.0015
+cameras:
+  - role: head
+    serial: mock-head
+    K: &K [[520, 0, 319.5], [0, 520, 239.5], [0, 0, 1]]
+    T_station_from_optical: [[0, -1, 0, 0.32], [-1, 0, 0, 0], [0, 0, -1, 0.94], [0, 0, 0, 1]]
+  - role: left_wrist
+    serial: mock-left
+    K: *K
+    T_link6_from_optical: &wrist [[0, 0.8, 0.6, -0.09], [-1, 0, 0, 0], [0, -0.6, 0.8, 0.05], [0, 0, 0, 1]]
+  - role: right_wrist
+    serial: mock-right
+    K: *K
+    T_link6_from_optical: *wrist
+simulated_objects:
+  - {center: [0.36, 0.16, 0.015], size: [0.05, 0.05, 0.05], rgb: [210, 50, 30]}
+  - {center: [0.40, -0.19, 0.02], size: [0.06, 0.06, 0.06], rgb: [40, 80, 210]}

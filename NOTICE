@@ -7,3 +7,7 @@ This repository incorporates and adapts components from:
 - PEAR (https://github.com/mit-han-lab/pear), Apache License 2.0.
 - HexaShell (https://github.com/HexaFuture/HexaShell), Apache License 2.0.
   See harness/NOTICE and harness/THIRD_PARTY_VERSIONS.md for third-party notices.
+- piper control, kinematics and collision code adapted from PEAR (Apache 2.0).
+  AgileX agx_arm_urdf (f6642ce0d7872c686f29c99e9e10cd23d1d49313) kinematics and
+  mesh-derived geometry are distributed under the MIT license. See
+  harness/src/rua_harness/real/piper/description/LICENSE.
