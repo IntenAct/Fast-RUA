@@ -2,12 +2,14 @@
 """Exercise the installed pyAgxArm parser using only in-memory python-can and the pinned SDK's test slave."""
 
 import errno
+import struct
 import sys
 import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import can
@@ -116,7 +118,42 @@ def require(condition, reason):
         raise RuntimeError(reason)
 
 
-def verify_pair(slave_type, *, rest=False, passive=False, query=False):
+def verify_station(config, followers):
+    """Replay a folded pair through the web startup, with no camera or browser required."""
+    from rua_harness.real.piper.web.robot import Station
+
+    station = Station(SimpleNamespace(value=0), threading.Event(), None, None, SimpleNamespace(value=time.monotonic()))
+    station.config = config
+    station.planner = Planner(config)
+    station.cameras = Mock()
+    station.preview_thread = Mock()
+    station.last_frame = time.monotonic()
+    done = threading.Event()
+
+    def monitor():
+        while not done.wait(0.04):
+            station.last_frame = station.startup_heartbeat.value = time.monotonic()
+
+    heartbeat = threading.Thread(target=monitor)
+    heartbeat.start()
+    with patch.object(station, "prepare"):
+        try:
+            result = station.execute("startup", {})
+            require(not result["error"] and result["report"]["confirmed"], result)
+            states, _ = station.controller.snapshot()
+            for side, state in states.items():
+                state.validate(enabled=True)
+                np.testing.assert_allclose(state.position, (0,) * 6 + (1,), atol=2e-5)
+                ids = [m.arbitration_id for m in followers[side].host_frames]
+                require(ids.count(0x471) == 1, ids)
+        finally:
+            done.set()
+            heartbeat.join()
+            station.release()
+    print("Virtual station folded startup, open grippers and zero hold OK.")
+
+
+def verify_pair(slave_type, *, rest=False, passive=False, query=False, station=False):
     StartupChecks.verify_sdk_revision()
     from pyAgxArm import create_agx_arm_config
 
@@ -180,6 +217,13 @@ def verify_pair(slave_type, *, rest=False, passive=False, query=False):
 
     with ExitStack() as stack:
         followers = {arm: Follower(channel) for arm, channel in devices.items()}
+        if station:
+            for name, angles, width in (
+                ("left", (3993, -2080, 2080, 18793, 22092, -18015), 99500),
+                ("right", (-1335, -2166, 1707, -6341, 22149, 3640), 96500),
+            ):
+                followers[name].position = [struct.pack(">ii", *angles[i : i + 2]) for i in range(0, 6, 2)]
+                followers[name].gripper = struct.pack(">II", width, 0)
         for follower in followers.values():
             follower.start()
             thread = threading.Thread(target=follower.stream, daemon=True)
@@ -191,6 +235,8 @@ def verify_pair(slave_type, *, rest=False, passive=False, query=False):
         stack.enter_context(patch("pyAgxArm.create_agx_arm_config", new=virtual_spec))
         links = {name: virtual_link(arm, {}) for name, arm in config.arms.items()}
         stack.enter_context(patch.object(StartupChecks, "reserve", return_value=links))
+        if station:
+            return verify_station(config, followers)
         if passive:
             left = followers["left"]
             with left._state_lock:
@@ -285,3 +331,4 @@ if __name__ == "__main__":
     verify_pair(CanSlave, query=True)
     verify_pair(CanSlave)
     verify_pair(CanSlave, rest=True)
+    verify_pair(CanSlave, rest=True, station=True)

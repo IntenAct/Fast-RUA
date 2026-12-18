@@ -1,12 +1,10 @@
 """Local configuration, with credentials kept out of task records and browser responses."""
 
 import hashlib
-import hmac
 import json
 import math
 import os
 import re
-import secrets
 import tempfile
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -57,26 +55,6 @@ def atomic(path, text):
     with tempfile.NamedTemporaryFile("w", dir=path.parent, delete=False) as f:
         f.write(text)
     os.replace(f.name, path)
-
-
-def set_password(password):
-    if not isinstance(password, str) or not 10 <= len(password) <= 256:
-        raise ValueError("密码长度需要 10 至 256 个字符")
-    salt = secrets.token_bytes(16)
-    atomic(PRIVATE / "password", (salt + digest(password, salt)).hex())
-
-
-def digest(password, salt):
-    return hashlib.scrypt(password.encode(), salt=salt, n=2**14, r=8, p=1)
-
-
-def valid_password(password):
-    stored = bytes.fromhex((PRIVATE / "password").read_text())
-    return (
-        isinstance(password, str)
-        and len(password) <= 256
-        and hmac.compare_digest(stored[16:], digest(password, stored[:16]))
-    )
 
 
 def key_path(config):

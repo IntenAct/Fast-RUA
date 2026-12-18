@@ -1,4 +1,4 @@
-"""HTTPS UI test fixture. Uses isolated records, a local password and no physical devices."""
+"""HTTPS UI test fixture. Uses isolated records and no physical devices."""
 
 import json
 import tempfile
@@ -30,11 +30,10 @@ class TestWorkers:
 
 
 class TestStation(robot.Station):
-    def connect(self):
+    def prepare(self):
         self.config = robot.load_config(mock=True)
         self.planner = robot.Planner(self.config)
         self.reconnect()
-        self.hw = self.bus.enter_context(robot.connected(self.config))
 
 
 def offline_worker(*args):
@@ -51,7 +50,6 @@ def main():
         settings.CONFIG = root / "config.json"
         settings.PRIVATE = launcher.PRIVATE = root
         settings.RUNS = root / "runs"
-        settings.set_password("browser-test-only")
         config = settings.defaults()
         config.update(web_port=28842, vllm_port=28843, gateway_port=28844, sam3_port=28845)
         settings.save(config)
@@ -80,7 +78,7 @@ def main():
                 )
         robot.serve = offline_worker
         web.run_app(
-            server.application(server.Console()),
+            server.application(server.Console(auto_start=True)),
             host="127.0.0.1",
             port=config["web_port"],
             ssl_context=launcher.tls(["127.0.0.1"]),

@@ -12,6 +12,7 @@ import pytest
 from aiohttp import web
 
 from rua_harness.real.piper import cameras
+from rua_harness.real.piper.web import __main__ as launcher
 from rua_harness.real.piper.web import robot, server, services, settings
 
 
@@ -24,8 +25,6 @@ def config(tmp_path, monkeypatch):
 
 
 def test_private_configuration(config):
-    settings.set_password("long-password")
-    assert settings.valid_password("long-password") and not settings.valid_password("incorrect")
     config.update(mode="remote", remote="https://inference.local/v1")
     settings.save(config, "example-secret")
     assert settings.load() == config
@@ -84,35 +83,38 @@ def test_service_failure(config, monkeypatch):
     assert "端口" in s.errors["vllm"] and not s.processes and not s.jobs
 
 
-def test_authenticated_single_page_and_stop(config):
+def test_passwordless_single_page_and_stop(config):
     c = server.Console()
     c.robot = SimpleNamespace(
         heartbeat=SimpleNamespace(value=time.monotonic()), pending="task", cancel=threading.Event()
     )
-    c.session, c.token = "session", "control"
+    c.token = "control"
     r = SimpleNamespace(
         path="/api/service", method="POST", headers={"Origin": "https://station"}, host="station", cookies={}
     )
-    with pytest.raises(web.HTTPUnauthorized):
-        asyncio.run(c.auth(r, c.write))
-    r.cookies[server.COOKIE] = "session"
+    r.json = AsyncMock(return_value={})
     with pytest.raises(web.HTTPConflict):
-        asyncio.run(c.auth(r, c.write))
+        asyncio.run(c.same_origin(r, c.write))
     r.headers["X-Station"] = "control"
     r.match_info = {"what": "service"}
-    r.json = AsyncMock(return_value={})
-    assert asyncio.run(c.auth(r, c.write)).status == 400
+    assert asyncio.run(c.same_origin(r, c.write)).status == 400
     r.path = "/api/stop"
     r.headers.pop("X-Station")
-    assert asyncio.run(c.auth(r, c.stop)).status == 200 and c.robot.cancel.is_set()
+    assert asyncio.run(c.same_origin(r, c.stop)).status == 200 and c.robot.cancel.is_set()
     r.headers["Origin"] = "https://other"
     with pytest.raises(web.HTTPForbidden):
-        asyncio.run(c.auth(r, c.stop))
+        asyncio.run(c.same_origin(r, c.stop))
 
 
 @pytest.fixture
 def station():
-    st = robot.Station(SimpleNamespace(value=time.monotonic()), threading.Event(), queue.Queue(), queue.Queue())
+    st = robot.Station(
+        SimpleNamespace(value=time.monotonic()),
+        threading.Event(),
+        queue.Queue(),
+        queue.Queue(),
+        SimpleNamespace(value=time.monotonic()),
+    )
     st.config = robot.load_config(mock=True)
     st.planner = robot.Planner(st.config)
     st.hw = st.bus.enter_context(robot.connected(st.config))
@@ -185,3 +187,98 @@ def test_station_retains_control_across_episodes(station, config, monkeypatch, t
         assert record["instruction"] == f"test {i}"
     assert st.execute("release", {})["error"] == ""
     assert not st.controller and not st.hw
+
+
+def test_no_startup_endpoint(config):
+    c = server.Console()
+    c.robot = SimpleNamespace(heartbeat=SimpleNamespace(value=time.monotonic()), pending="")
+    c.token = "control"
+    r = SimpleNamespace(headers={"X-Station": c.token}, match_info={"what": "startup"}, json=AsyncMock(return_value={}))
+    with pytest.raises(web.HTTPNotFound):
+        asyncio.run(c.write(r))
+
+
+@pytest.mark.parametrize("folded", [(), ("left",), ("right",), ("left", "right")])
+def test_startup_preflight_before_recovery(station, monkeypatch, folded):
+    hw = station.hw
+    for side in folded:
+        hw.positions[side] = (0, -0.035, 0.03, 0, 0, 0, 0.9)
+    expected = "both" if len(folded) == 2 else next(iter(folded), None)
+    recovery = Mock(return_value={"phase": "complete", "side": expected})
+    monkeypatch.setattr(robot, "recover_rest", recovery)
+    plan = station.planner.plan_home
+
+    def checked_home(*args):
+        recovery.assert_not_called()
+        return plan(*args)
+
+    monkeypatch.setattr(station.planner, "plan_home", checked_home)
+    check_owner = Mock()
+    robot.startup_recovery(hw, station.planner, check_owner)
+    if folded:
+        recovery.assert_called_once_with(hw, expected, station.planner.checker, check_owner)
+    else:
+        recovery.assert_not_called()
+
+
+def test_rejected_home_prevents_recovery_and_enable(station, monkeypatch):
+    hw = station.hw
+    hw.positions["left"] = (0, -0.035, 0.03, 0, 0, 0, 0.9)
+    monkeypatch.setattr(station, "hw", None)
+    monkeypatch.setattr(station, "prepare", Mock())
+    monkeypatch.setattr(station, "bus", Mock())
+    station.bus.enter_context.return_value = hw
+    monkeypatch.setattr(robot, "recover_rest", Mock())
+    monkeypatch.setattr(station.planner, "plan_home", Mock(side_effect=ValueError("path blocked")))
+    result = station.execute("startup", {})
+    assert "path blocked" in result["error"] and "path blocked" in station.fault
+    robot.recover_rest.assert_not_called()
+    assert not hw.enabled and not any(hw.writes.values())
+
+
+@pytest.mark.parametrize("reason", ["stop", "timeout"])
+def test_startup_cancel_before_connect(station, monkeypatch, reason):
+    monkeypatch.setattr(station, "hw", None)
+    monkeypatch.setattr(station, "prepare", Mock())
+    if reason == "stop":
+        station.cancel.set()
+    else:
+        station.startup_heartbeat.value -= 4
+    assert station.execute("startup", {})["error"]
+    station.prepare.assert_not_called()
+
+
+def test_manual_enable_diagnostic(station, monkeypatch):
+    monkeypatch.setattr(station.cameras, "check_intrinsics", Mock(side_effect=RuntimeError("left camera failure")))
+    result = station.execute("enable", {})
+    assert "left camera failure" in station.fault == result["error"]
+
+
+def test_preview_reports_folded_joint_angles(station):
+    station.hw.positions["left"] = (0, -0.035, 0.03, 0, 0, 0, 0.9)
+    assert any("left" in b and "J2 -2.01°" in b for b in station.snapshot()["blockers"])
+    assert not station.hw.enabled
+
+
+@pytest.mark.parametrize("args, auto", [([], True), (["--manual"], False)])
+def test_launcher_requires_port_before_start(config, monkeypatch, args, auto):
+    monkeypatch.setattr("sys.argv", ["start-piper", *args])
+    monkeypatch.setattr(launcher, "PRIVATE", settings.PRIVATE)
+    monkeypatch.setattr(launcher.subprocess, "check_output", Mock(return_value=""))
+    monkeypatch.setattr(launcher.socket, "create_server", Mock(side_effect=OSError("address in use")))
+    monkeypatch.setattr(launcher, "Console", Mock())
+    monkeypatch.setattr(launcher.web, "run_app", Mock())
+    with pytest.raises(OSError, match="address in use"):
+        launcher.main()
+    launcher.Console.assert_called_once_with(auto_start=auto)
+    launcher.web.run_app.assert_not_called()
+
+
+def test_last_frame_request_after_release(config):
+    c = server.Console()
+    c.robot = SimpleNamespace(images={})
+    r = SimpleNamespace(match_info={"name": "head"})
+    assert asyncio.run(c.camera(r)).status == 204
+    r.match_info["name"] = "unknown"
+    with pytest.raises(web.HTTPNotFound):
+        asyncio.run(c.camera(r))

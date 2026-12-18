@@ -350,7 +350,7 @@ class SimulatedHardware:
     def connect(self):
         self.connected = True
 
-    def read(self):
+    def read(self, *, startup=False):
         if not self.connected or self.link_error:
             raise FeedbackError(self.link_error or "Simulator closed")
         now = time.monotonic()

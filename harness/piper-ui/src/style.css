@@ -635,7 +635,7 @@ main > .warn {
   box-shadow: 0 6px 18px #243c3524;
 }
 .overlay,
-.login {
+.connecting {
   display: grid;
   place-items: center;
 }
@@ -660,24 +660,8 @@ main > .warn {
   font-size: 15px;
   line-height: 1.8;
 }
-.login {
+.connecting {
   min-height: 100vh;
-}
-.login form {
-  width: min(410px, 90vw);
-  padding: 36px;
-  gap: 25px;
-  box-shadow: 0 18px 50px #17372710;
-}
-.login h2 {
-  margin-bottom: 8px;
-}
-.login input,
-.login button {
-  padding: 13px;
-}
-.login small {
-  text-align: center;
 }
 @media (max-width: 1100px) {
   .cameras {

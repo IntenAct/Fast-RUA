@@ -120,12 +120,16 @@ def diagnostics(config, query=False):
 
 def home_plans(loop, planner):
     states, start = loop.snapshot()
+    return plan_return(planner, start, {k: state.position for k, state in states.items()})
+
+
+def plan_return(planner, start, positions):
     zeros = ((0.0,) * 6 + (1.0,)) * 2
     # Check the complete return before moving either gripper.
     planned = list(start)
     opens = []
     for side in LAYOUT.arms:
-        part = planner.plan_gripper(side, planned, 1.0, states[side].position[6])
+        part = planner.plan_gripper(side, planned, 1.0, positions[side][6])
         opens.append(part)
         planned = part.goal
     home = planner.plan_home("both", planned, zeros)

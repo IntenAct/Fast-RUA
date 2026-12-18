@@ -107,7 +107,6 @@ export async function api<T = unknown>(path: string, body?: unknown): Promise<T>
       : {method: 'POST', headers: {'Content-Type': 'application/json', 'X-Station': token}, body: JSON.stringify(body)},
   );
   if (!response.ok) {
-    if (response.status === 401 && path !== 'login') window.dispatchEvent(new Event('unauthorized'));
     throw Error(await response.text());
   }
   return response.json();

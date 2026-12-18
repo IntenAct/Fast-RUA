@@ -1,4 +1,4 @@
-"""Authenticated station API. Only one live socket receives a command token."""
+"""Trusted LAN station API. Only one live socket receives a command token."""
 
 import asyncio
 import contextlib
@@ -6,7 +6,6 @@ import json
 import re
 import secrets
 import time
-from collections import deque
 from pathlib import Path
 
 import aiohttp
@@ -17,7 +16,6 @@ from .robot import CAMERAS, Robot
 from .services import LOGS, NAMES, Services, gpus
 
 STATIC = settings.CONFIG_DIR.parent / "piper-ui" / "dist"
-COOKIE = "__Host-rua-station"
 
 
 def rows(path):
@@ -65,15 +63,14 @@ def folder(c, name):
 
 
 class Console:
-    def __init__(self, robot_factory=Robot):
+    def __init__(self, robot_factory=Robot, *, auto_start=False):
+        self.auto_start = auto_start
         self.robot_factory = robot_factory
         self.config = settings.load()
         self.port = self.config["web_port"]
-        self.session = ""
         self.token = ""
         self.ws = None
         self.lock = asyncio.Lock()
-        self.attempts = deque()
         self.task = ""
         self.started = 0
 
@@ -95,6 +92,8 @@ class Console:
 
             tasks = [asyncio.create_task(fn()) for fn in (monitor, health)]
             try:
+                if self.auto_start:
+                    self.robot.issue("startup", {})
                 yield
             finally:
                 self.robot.cancel.set()
@@ -110,42 +109,15 @@ class Console:
             await self.ws.close()
 
     @web.middleware
-    async def auth(self, r, handler):
+    async def same_origin(self, r, handler):
         if r.method != "GET" or r.path == "/api/live":
             if r.headers.get("Origin") != "https://" + r.host:
                 raise web.HTTPForbidden()
-        if r.path.startswith("/api/") and r.path != "/api/login":
-            if not self.session or not secrets.compare_digest(self.session, r.cookies.get(COOKIE, "")):
-                raise web.HTTPUnauthorized()
-            if r.method != "GET" and r.path != "/api/stop":
-                if (
-                    not self.token
-                    or self.token != r.headers.get("X-Station")
-                    or time.monotonic() - self.robot.heartbeat.value > 3
-                ):
-                    raise web.HTTPConflict(text="页面未连接或已有控制页面")
         try:
             response = await handler(r)
         except (ValueError, OSError, KeyError, RuntimeError) as exc:
             return web.Response(text=str(exc), status=400)
         return response
-
-    async def login(self, r):
-        now = time.monotonic()
-        while self.attempts and self.attempts[0] < now - 60:
-            self.attempts.popleft()
-        if len(self.attempts) >= 10:
-            raise web.HTTPTooManyRequests(text="请稍后重试")
-        self.attempts.append(now)
-        body = await r.json()
-        if not isinstance(body, dict) or not await asyncio.to_thread(settings.valid_password, body.get("password")):
-            raise web.HTTPUnauthorized(text="密码错误")
-        self.attempts.clear()
-        if not self.session:
-            self.session = secrets.token_hex(32)
-        res = web.json_response({})
-        res.set_cookie(COOKIE, self.session, secure=True, httponly=True, samesite="Strict", max_age=86400 * 30)
-        return res
 
     def state(self):
         robot = self.robot
@@ -207,7 +179,8 @@ class Console:
             raise web.HTTPNotFound()
         image = self.robot.images.get(name)
         if not image:
-            raise web.HTTPNotFound()
+            # A final frame request can race the release notification.
+            return web.Response(status=204)
         return web.Response(body=image, content_type="image/jpeg")
 
     async def read(self, r):
@@ -290,12 +263,6 @@ class Console:
                 self.services.remote = {}
                 self.services.health.clear()
                 await self.services.refresh(c)
-            elif action == "password":
-                if not await asyncio.to_thread(settings.valid_password, body.get("old")):
-                    raise ValueError("当前密码错误")
-                await asyncio.to_thread(settings.set_password, body["password"])
-                self.session = ""
-                await self.ws.close()
             elif action == "check":
                 await self.services.check(self.config)
                 return web.json_response(self.state())
@@ -346,11 +313,10 @@ async def headers(request, response):
 
 
 def application(console):
-    app = web.Application(middlewares=[console.auth], client_max_size=65536)
+    app = web.Application(middlewares=[console.same_origin], client_max_size=65536)
     app.cleanup_ctx.append(console.lifecycle)
     app.on_shutdown.append(console.shutdown)
     app.on_response_prepare.append(headers)
-    app.router.add_post("/api/login", console.login)
     app.router.add_post("/api/stop", console.stop)
     app.router.add_get("/api/live", console.live)
     app.router.add_get("/api/camera/{name}", console.camera)

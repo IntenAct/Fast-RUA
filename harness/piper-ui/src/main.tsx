@@ -17,8 +17,6 @@ import {
   ShieldCheck,
   MessageSquare,
   Activity,
-  Lock,
-  ArrowRight,
   Radio,
   X,
   AlertTriangle,
@@ -32,6 +30,7 @@ import './style.css';
 
 const tabs = ['工作台', '服务管理', '历史记录', '系统设置'];
 const commands: Record<string, string> = {
+  startup: '自动使能与回零',
   connect: '连接设备',
   release: '释放控制',
   enable: '使能双臂',
@@ -51,51 +50,6 @@ function Brand() {
   );
 }
 
-function Login({done}: {done: () => void}) {
-  const [pw, set] = useState(''),
-    [error, fail] = useState('');
-  return (
-    <div className="login grid-bg">
-      <form
-        className="panel stack"
-        onSubmit={async (e) => {
-          e.preventDefault();
-          try {
-            await api('login', {password: pw});
-            done();
-          } catch (e) {
-            fail((e as Error).message);
-          }
-        }}
-      >
-        <Brand />
-        <div>
-          <h2>双臂控制工作台</h2>
-          <p>输入工作站密码，连接本机或局域网控制台。</p>
-        </div>
-        <label>
-          工作台密码
-          <input
-            autoFocus
-            required
-            autoComplete="current-password"
-            type="password"
-            value={pw}
-            onChange={(e) => set(e.target.value)}
-          />
-        </label>
-        {error && <span className="warn">{error}</span>}
-        <button className="primary">
-          登录工作台 <ArrowRight />
-        </button>
-        <small>
-          <Lock /> HTTPS · 真机控制
-        </small>
-      </form>
-    </div>
-  );
-}
-
 function Camera({role, label, robot: r}: {role: string; label: string; robot: Robot}) {
   const img = useRef<HTMLImageElement>(null);
   const [large, expand] = useState(false);
@@ -109,7 +63,7 @@ function Camera({role, label, robot: r}: {role: string; label: string; robot: Ro
     async function frame() {
       try {
         const res = await fetch('/api/camera/' + role, {signal: controller.signal});
-        if (!res.ok) throw Error();
+        if (!res.ok || res.status === 204) throw Error();
         const blob = await res.blob();
         if (alive && img.current) {
           const url = URL.createObjectURL(blob);
@@ -209,24 +163,10 @@ function App() {
     [task, write] = useState(''),
     [confirm, ask] = useState(''),
     [run, setRun] = useState<Run>();
-  const [auth, login] = useState<boolean | null>(null);
   const [waiting, wait] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
-  const load = () =>
-    api<Settings>('config')
-      .then((s) => {
-        configure(s);
-        login(true);
-      })
-      .catch(() => login(false));
+  const load = () => api<Settings>('config').then(configure);
   useEffect(() => {
-    const deny = () => login(false);
-    window.addEventListener('unauthorized', deny);
-    load();
-    return () => window.removeEventListener('unauthorized', deny);
-  }, []);
-  useEffect(() => {
-    if (!auth) return;
     let active = true,
       socket: WebSocket,
       hb = 0,
@@ -234,6 +174,15 @@ function App() {
       last = 0;
     const open = () => {
       socket = new WebSocket('wss://' + location.host + '/api/live');
+      socket.onopen = () => {
+        const current = socket;
+        load().catch((e: Error) => {
+          if (active && socket === current) {
+            fail(e.message);
+            current.close();
+          }
+        });
+      };
       socket.onmessage = (e) => {
         if (!active) return;
         last = Date.now();
@@ -259,15 +208,7 @@ function App() {
         connect(false);
         if (active) {
           ask('');
-          retry = window.setTimeout(() => {
-            api('state')
-              .then(() => {
-                if (active) open();
-              })
-              .catch(() => {
-                if (active) load();
-              });
-          }, 1600);
+          retry = window.setTimeout(open, 1600);
         }
       };
     };
@@ -278,7 +219,7 @@ function App() {
       clearTimeout(retry);
       socket?.close();
     };
-  }, [auth]);
+  }, []);
   const r = state?.robot;
   const id = r?.run;
   const running = r?.pending === 'task';
@@ -322,10 +263,9 @@ function App() {
       return false;
     }
   }
-  if (auth === false) return <Login done={load} />;
   if (!settings || !state || !r)
     return (
-      <div className="login">
+      <div className="connecting">
         <div className="stack">
           <Brand />
           <p>正在连接工作台，请确认没有其他控制页面。</p>
@@ -399,6 +339,11 @@ function App() {
           <div className="warn">
             <AlertTriangle />
             控制连接已断开，正在重新连接，请现场确认机械臂状态。
+          </div>
+        )}
+        {r.pending === 'startup' && (
+          <div className="warn row">
+            <AlertTriangle /> 正在自动使能双臂、打开双爪并回零。请远离工作区，保持急停可用。
           </div>
         )}
         {message && (

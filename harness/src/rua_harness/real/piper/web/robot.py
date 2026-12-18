@@ -2,6 +2,7 @@
 
 import contextlib
 import json
+import logging
 import multiprocessing as mp
 import os
 import queue
@@ -16,14 +17,37 @@ import numpy as np
 
 from ....benches.pose import angles_of
 from ...franka.operator_stop import OperatorStop, TerminalStop
-from ..__main__ import EpisodeSettings, home_plans
+from ..__main__ import EpisodeSettings, home_plans, plan_return
 from ..cameras import CalibratedCameras, oriented
 from ..config import CAMERAS, CONFIG_DIR, load_config
+from ..hardware.arm_state import bounded_hold
+from ..hardware.rest import folded_sides, recover_rest, recovery_targets
 from ..joint.control_loop import Cancelled, ControlLoop
-from ..layout import LAYOUT
+from ..layout import BOTH_ARMS, LAYOUT
 from ..motion.planner import Planner
 from ..session import DualArmEpisode, DualArmSession, check_stop, connected
 from .settings import episode_options, results
+
+
+def startup_recovery(hw, planner, check_owner):
+    """Preflight the entire return from the projected hold before any actuator command."""
+    check_owner()
+    positions = {k: state.position for k, state in hw.read(startup=True).items()}
+    checker = planner.checker
+    checker.check_workspace(LAYOUT.join(positions))
+    folded = list(folded_sides(positions))
+    if folded:
+        side = BOTH_ARMS if len(folded) == 2 else folded[0]
+        positions.update(recovery_targets(hw.config, side, positions, checker))
+    targets = bounded_hold(positions, hw.config.joint_limits())
+    checker.check(LAYOUT.join(positions))
+    plan_return(planner, LAYOUT.join(targets), positions)
+    check_owner()
+    if folded:
+        print(f"[piper] 折叠位置恢复 · {side}", flush=True)
+        report = recover_rest(hw, side, checker, check_owner)
+        if report["side"] != side or report["phase"] != "complete":
+            raise RuntimeError(f"{side} 折叠位置恢复未完成")
 
 
 def feedback(kin, positions):
@@ -79,7 +103,7 @@ class StationLoop(ControlLoop):
         super().__init__(station.hw, stop_requested=station.cancelled)
 
     def execute(self, plan, cancel_event=None):
-        if self.station.action != "home":
+        if self.station.action not in ("home", "startup"):
             self.station.plan = describe(self.station.planner.kin, [plan])
         if self.station.cancelled():
             raise OperatorStop("操作已取消")
@@ -103,7 +127,8 @@ class SharedCameras(CalibratedCameras):
 
 
 class Station:
-    def __init__(self, heartbeat, cancel, frames, status):
+    def __init__(self, heartbeat, cancel, frames, status, startup_heartbeat):
+        self.startup_heartbeat = startup_heartbeat
         self.heartbeat = heartbeat
         self.cancel = cancel
         self.frames = frames
@@ -124,23 +149,24 @@ class Station:
         self.episode = None
 
     def cancelled(self):
+        heartbeat = self.startup_heartbeat if self.action == "startup" else self.heartbeat
         return (
             self.cancel.is_set()
-            or time.monotonic() - self.heartbeat.value > 3
+            or time.monotonic() - heartbeat.value > 3
             or bool(self.fault or self.camera_error or (self.stop and self.stop.requested))
         )
 
     def watch(self):
         while True:
             time.sleep(0.04)
-            if self.action not in ("enable", "home", "task"):
+            if self.action not in ("startup", "enable", "home", "task"):
                 continue
-            if time.monotonic() - self.last_frame > 3:
+            if self.last_frame and time.monotonic() - self.last_frame > 3:
                 self.camera_error = "相机预览超时，请重新连接"
             stop = self.stop
             if stop and not stop.requested and self.cancelled():
                 stop.request(
-                    self.fault or self.camera_error or ("网页停止" if self.cancel.is_set() else "页面心跳中断")
+                    self.fault or self.camera_error or ("网页停止" if self.cancel.is_set() else "控制心跳中断")
                 )
                 if self.action == "task":
                     os.kill(os.getpid(), signal.SIGUSR1)
@@ -200,7 +226,7 @@ class Station:
         self.home = self.plan = None
         self.last_frame = 0
 
-    def connect(self):
+    def prepare(self):
         self.config = load_config()
         if self.config.backend != "socketcan" or set(self.config.cameras) != set(CAMERAS):
             raise ValueError("需要 socketcan 真机配置和三路相机")
@@ -208,6 +234,9 @@ class Station:
             raise ValueError(", ".join(errors))
         self.planner = Planner(self.config)
         self.reconnect()
+
+    def connect(self):
+        self.prepare()
         try:
             with self.guard:
                 self.hw = self.bus.enter_context(connected(self.config))
@@ -215,27 +244,55 @@ class Station:
             self.release()
             raise
 
-    def enable(self):
+    def require_owner(self):
+        if self.cancelled():
+            self.stop.request(self.camera_error or self.fault or "操作取消或控制心跳中断")
+        check_stop(self.stop)
+
+    def enable(self, *, startup=False):
         self.config.require_commissioned()
         self.cameras.check_intrinsics()
+        self.require_owner()
         with self.guard:
             self.bus.close()
             self.hw = None
-            try:
-                self.hw = self.bus.enter_context(connected(self.config, motion=True))
-                with self.stop.defer():
+            self.hw = self.bus.enter_context(connected(self.config, motion=True))
+            with self.stop.defer():
+                if startup:
+                    startup_recovery(self.hw, self.planner, self.require_owner)
+                self.hw.enable(LAYOUT.arms, self.require_owner, self.planner.checker)
+            self.controller = StationLoop(self).start()
+            self.cameras.control = self.controller
 
-                    def require_owner():
-                        if self.cancelled():
-                            self.stop.request("使能已取消")
-                        check_stop(self.stop)
-
-                    self.hw.enable(LAYOUT.arms, require_owner, self.planner.checker)
-                self.controller = StationLoop(self).start()
-                self.cameras.control = self.controller
-            except BaseException:
-                self.fault = "使能未完成，请现场核对电机及夹爪状态并释放控制"
-                raise
+    def startup(self):
+        self.require_owner()
+        self.prepare()
+        deadline = time.monotonic() + 10
+        while not self.last_frame:
+            self.require_owner()
+            if time.monotonic() > deadline:
+                raise TimeoutError("等待首帧相机预览超时")
+            time.sleep(0.04)
+        self.enable(startup=True)
+        self.require_owner()
+        # Replan using the actual hold after takeover or recovery.
+        with self.guard:
+            plans = home_plans(self.controller, self.planner)
+            self.plan = describe(self.planner.kin, plans)
+        for plan in plans:
+            self.require_owner()
+            result = self.controller.execute(plan)
+            if plan.grip_arm and result.get("outcome") != "open":
+                raise RuntimeError(f"{plan.grip_arm} 夹爪打开未确认")
+        states, _ = self.controller.snapshot()
+        for side, goal in LAYOUT.split(plans[-1].goal).items():
+            states[side].validate(enabled=True)
+            if not states[side].within_hold(goal, self.config):
+                raise RuntimeError(f"{side} 回零或开爪未确认")
+        if self.controller.status != "HOLD":
+            raise RuntimeError("双臂保持状态未确认")
+        self.require_owner()
+        print("[piper] 双臂已使能、开爪并回零，保持控制", flush=True)
 
     def task(self, task, c):
         defaults = json.loads((CONFIG_DIR / "piper.settings.example.json").read_text())
@@ -266,7 +323,13 @@ class Station:
                 states, errors = self.hw.diagnostics()
                 if errors:
                     raise RuntimeError(str(errors))
-            view = feedback(self.planner.kin, {s: a.position for s, a in states.items()})
+            positions = {s: a.position for s, a in states.items()}
+            blockers = self.config.motion_blockers()
+            if not self.controller:
+                for side in folded_sides(positions):
+                    j2, j3 = np.rad2deg(positions[side][1:3])
+                    blockers.append(f"{side} 折叠下垂，J2 {j2:.2f}°、J3 {j3:.2f}°。手动使能前需要折叠恢复。")
+            view = feedback(self.planner.kin, positions)
             links = self.hw.bus_status()
             for s, a in states.items():
                 view["arms"][s].update(
@@ -286,7 +349,7 @@ class Station:
             return dict(
                 view=view,
                 mode=self.controller.status if self.controller else "preview",
-                blockers=self.config.motion_blockers(),
+                blockers=blockers,
             )
 
     def publish(self):
@@ -294,7 +357,7 @@ class Station:
             try:
                 data = self.snapshot()
             except Exception as e:
-                self.fault = str(e)
+                self.fault = self.fault or str(e)
                 data = {}
             episode = self.episode
             data.update(
@@ -315,6 +378,8 @@ class Station:
             time.sleep(0.1)
 
     def perform(self, action, data):
+        if action == "startup" and not self.hw and not self.fault:
+            return self.startup()
         if action == "release":
             return self.release()
         if action == "connect" and not self.hw and not self.fault:
@@ -353,30 +418,34 @@ class Station:
         error = ""
         result = None
         try:
-            if action in ("task", "home", "enable"):
+            if action in ("startup", "task", "home", "enable"):
                 self.stop_report = None
             result = self.perform(action, data)
         except (OperatorStop, Cancelled):
-            error = "操作已停止"
+            error = self.stop.reason or self.camera_error or self.fault or "操作已停止"
         except Exception as e:
-            error = str(e)
+            error = str(e) or type(e).__name__
         finally:
             self.stop.cleaning = True
-            if self.controller and action in ("home", "task"):
+            if error and action in ("startup", "enable"):
+                label = "自动使能与回零" if action == "startup" else "使能"
+                self.fault = error = f"{label}未完成：{error}。请现场核对电机及夹爪状态并释放控制"
+                logging.error("[piper] %s", error)
+            if self.controller and action in ("startup", "home", "task"):
                 self.stop_report = self.controller.stop_owned_execution()
                 self.stop_report["gripper"] = self.controller.gripper_in_flight
                 if not self.stop_report["confirmed"] or self.stop_report["gripper"]:
-                    self.fault = "停止未确认或夹爪指令可能继续，请现场检查"
+                    self.fault = error + " 停止未确认或夹爪指令可能继续，请现场检查"
             self.action = ""
             self.stop = None
         return dict(error=error, result=result, report=self.stop_report)
 
 
-def serve(pipe, heartbeat, cancel, frames, status):
+def serve(pipe, heartbeat, cancel, frames, status, startup_heartbeat):
     os.setsid()
     frames.cancel_join_thread()
     status.cancel_join_thread()
-    station = Station(heartbeat, cancel, frames, status)
+    station = Station(heartbeat, cancel, frames, status, startup_heartbeat)
 
     def interrupt(*_):
         if station.stop and station.action == "task":
@@ -403,11 +472,15 @@ class Robot:
     def __init__(self):
         ctx = mp.get_context("spawn")
         self.heartbeat = ctx.Value("d", 0)
+        # Only the launcher owns startup. It cannot refresh a browser command lease.
+        self.startup_heartbeat = ctx.Value("d", 0)
         self.cancel = ctx.Event()
         self.frames = ctx.Queue(2)
         self.status = ctx.Queue(2)
         self.pipe, child = ctx.Pipe()
-        self.proc = ctx.Process(target=serve, args=(child, self.heartbeat, self.cancel, self.frames, self.status))
+        self.proc = ctx.Process(
+            target=serve, args=(child, self.heartbeat, self.cancel, self.frames, self.status, self.startup_heartbeat)
+        )
         self.proc.start()
         child.close()
         self.state = {}
@@ -424,6 +497,11 @@ class Robot:
             self.state = {}
             self.images = {}
             return
+        if self.pending == "startup":
+            now = time.monotonic()
+            if now - self.startup_heartbeat.value > 3:
+                self.cancel.set()
+            self.startup_heartbeat.value = now
         while True:
             try:
                 t, self.images = self.frames.get_nowait()
@@ -457,6 +535,8 @@ class Robot:
             raise ValueError("控制器忙或已断开")
         self.cancel.clear()
         self.error = ""
+        if name == "startup":
+            self.startup_heartbeat.value = time.monotonic()
         self.pending = name
         self.pipe.send((name, data))
 

@@ -1,18 +1,20 @@
 import {test, expect} from '@playwright/test';
-test('login, services, saved settings and real three.js scene from recorded feedback', async ({
+test('automatic startup, services, saved settings and real three.js scene from recorded feedback', async ({
   page,
   context,
 }, testInfo) => {
   const errors: string[] = [];
+  page.on('response', (res) => {
+    if (res.status() >= 400) errors.push(res.status() + ' ' + res.url());
+  });
   page.on('pageerror', (e) => errors.push(e.message));
   page.on('console', (e) => {
     if (e.type() === 'error') console.log(e.text());
   });
   await page.goto('/');
-  await page.locator('input[type=password]').fill('browser-test-only');
   const button = (name: string) => page.getByRole('button', {name, exact: true});
-  await button('登录工作台').click();
-  await expect(button('连接设备')).toBeVisible();
+  await expect(page.getByText('已使能 · 保持姿态')).toBeVisible({timeout: 15000});
+  await expect(page.locator('input[type=password]')).toHaveCount(0);
   await expect(button('使能双臂')).toBeDisabled();
   await page.screenshot({path: testInfo.outputPath('station.png'), fullPage: true});
   const other = await context.newPage();
@@ -21,6 +23,11 @@ test('login, services, saved settings and real three.js scene from recorded feed
   await other.close();
   await button('停止运动').click();
   await expect(page.getByText(/停止请求已发送/)).toBeVisible();
+  await button('释放控制').first().click();
+  await button('确认释放控制').click();
+  await expect(button('连接设备')).toBeEnabled();
+  await page.reload();
+  await expect(button('连接设备')).toBeEnabled();
   await button('连接设备').click();
   await expect(page.getByText('只读预览')).toBeVisible();
   await expect

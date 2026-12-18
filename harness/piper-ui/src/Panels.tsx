@@ -234,8 +234,6 @@ export function SettingsPage({state, settings, send}: Common) {
   const [c, set] = useState(settings.config),
     [key, secret] = useState(''),
     [clear, remove] = useState(false);
-  const [old, oldPw] = useState(''),
-    [password, newPw] = useState('');
   const change = (k: string, v: string | boolean | number) => set({...c, [k]: v});
   async function save(apply = false) {
     if (await send('config', {config: c, key: clear ? '' : key || undefined})) {
@@ -369,23 +367,8 @@ export function SettingsPage({state, settings, send}: Common) {
           </section>
         ))}
         <section className="panel padded">
-          <h3>工作台密码</h3>
-          <div className="fields">
-            <label>
-              当前密码
-              <input type="password" value={old} onChange={(e) => oldPw(e.target.value)} />
-            </label>
-            <label>
-              新密码 · 至少 10 位<input type="password" value={password} onChange={(e) => newPw(e.target.value)} />
-            </label>
-            <button
-              onClick={async () => {
-                if (await send('password', {old, password})) location.reload();
-              }}
-            >
-              更新并重新登录
-            </button>
-          </div>
+          <h3>工作台访问</h3>
+          <p>局域网免登录。请仅向可信设备开放端口。默认启动工作台会使能双臂、打开双爪并回零。</p>
           <p>保存配置不会自动重启服务。模型路径使用工作站上的目录。修改网页端口后需在工作站重启控制台。</p>
         </section>
       </div>
