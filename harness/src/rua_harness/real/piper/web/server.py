@@ -269,7 +269,7 @@ class Console:
                 return web.json_response(self.state())
             elif action == "service":
                 await self.services.request(body["name"], body["action"], self.config)
-            elif action in ("connect", "enable", "cameras", "release", "preview_home", "home", "task"):
+            elif action in ("connect", "enable", "cameras", "release", "home", "task"):
                 if action in ("enable", "release", "home", "task") and body.get("confirmed") is not True:
                     raise ValueError("需要显式确认")
                 if action == "task":

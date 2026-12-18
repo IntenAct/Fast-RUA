@@ -136,22 +136,39 @@ def test_no_simulated_site_on_web(station, monkeypatch):
     assert "socketcan" in station.execute("connect", {})["error"]
 
 
-def test_station_home_preview_only_once_and_heartbeat(station):
+def test_station_direct_home_and_heartbeat(station):
     st = station
-    assert st.execute("enable", {})["error"] == ""
-    result = st.execute("preview_home", {})
-    assert not result["error"]
-    plan = result["result"]
+    assert not st.execute("enable", {})["error"]
+    for side in robot.LAYOUT.arms:
+        _, start = st.controller.snapshot()
+        st.controller.execute(st.planner.plan_gripper(side, start, 0.9))
+    before = st.hw.writes.copy()
+    st.heartbeat.value = st.last_frame = time.monotonic()
+    assert st.execute("home", {"id": "obsolete"})["error"]
+    assert st.hw.writes == before
+    result = st.execute("home", {})
+    assert not result["error"] and result["report"]["confirmed"]
+    plan = st.plan
     for side in robot.LAYOUT.arms:
         arm = plan["arms"][side]["solution"]
         np.testing.assert_allclose(arm["tcp"], st.planner.kin.fk_rua_pose(side, (0,) * 6))
         assert plan["paths"][side][-1] == np.asarray(arm["tcp"])[:3, 3].tolist()
-    assert st.execute("home", {"id": "wrong"})["error"]
-    assert st.execute("home", {"id": plan["id"]})["report"]["confirmed"]
-    assert st.execute("home", {"id": plan["id"]})["error"]
+        assert st.hw.writes[side] > before[side]
+        assert st.hw.positions[side][-1] == 1.0
     st.heartbeat.value -= 4
-    assert st.execute("preview_home", {})["error"]
-    assert st.cancelled()
+    writes = st.hw.writes.copy()
+    assert st.execute("home", {})["error"]
+    assert st.cancelled() and st.hw.writes == writes
+
+
+def test_direct_home_checks_path_before_opening_grippers(station, monkeypatch):
+    assert not station.execute("enable", {})["error"]
+    monkeypatch.setattr(station.planner, "plan_home", Mock(side_effect=ValueError("path blocked")))
+    monkeypatch.setattr(station.controller, "execute", Mock())
+    assert "path blocked" in station.execute("home", {})["error"]
+    station.controller.execute.assert_not_called()
+    assert not any(station.hw.writes.values())
+    assert station.plan is None
 
 
 def test_expired_heartbeat_brakes_a_move(station):

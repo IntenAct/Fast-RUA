@@ -141,7 +141,6 @@ class Station:
         self.guard = threading.Lock()
         self.stop = None
         self.plan = None
-        self.home = None
         self.run = ""
         self.trace = None
         self.last_frame = 0
@@ -223,7 +222,7 @@ class Station:
             self.hw = None
         self.disconnect_cameras()
         self.fault = self.camera_error = ""
-        self.home = self.plan = None
+        self.plan = None
         self.episode = None  # The completed session also references the shared controller.
         self.last_frame = 0
 
@@ -275,9 +274,14 @@ class Station:
                 raise TimeoutError("等待首帧相机预览超时")
             time.sleep(0.04)
         self.enable(startup=True)
+        self.return_home()
+        print("[piper] 双臂已使能、开爪并回零，保持控制", flush=True)
+
+    def return_home(self):
         self.require_owner()
-        # Replan using the actual hold after takeover or recovery.
+        # Plan the entire return from the current hold before opening either gripper.
         with self.guard:
+            self.plan = None
             plans = home_plans(self.controller, self.planner)
             self.plan = describe(self.planner.kin, plans)
         for plan in plans:
@@ -293,7 +297,6 @@ class Station:
         if self.controller.status != "HOLD":
             raise RuntimeError("双臂保持状态未确认")
         self.require_owner()
-        print("[piper] 双臂已使能、开爪并回零，保持控制", flush=True)
 
     def task(self, task, c):
         defaults = json.loads((CONFIG_DIR / "piper.settings.example.json").read_text())
@@ -367,7 +370,6 @@ class Station:
                 fault=self.fault,
                 camera_error=self.camera_error,
                 plan=self.plan,
-                home_id=self.plan["id"] if self.plan and self.home else None,
                 action=self.action,
                 run=self.run,
                 report=self.stop_report,
@@ -395,20 +397,11 @@ class Station:
             return self.enable()
         if not self.controller:
             raise ValueError("请先使能")
-        if action == "preview_home":
-            self.home = None
-            plans = home_plans(self.controller, self.planner)
-            self.plan = describe(self.planner.kin, plans)
-            self.home = plans
-            return self.plan
-        if action == "home" and self.home and data.get("id") == self.plan["id"]:
-            plans = self.home
-            self.home = None
-            for plan in plans:
-                self.controller.execute(plan)
-            return None
+        if action == "home":
+            if "id" in data:
+                raise ValueError("已取消预检方案，请刷新工作台后直接回零")
+            return self.return_home()
         if action == "task":
-            self.home = None
             self.recorded = None
             return self.task(data["task"], data["config"])
         raise ValueError("当前状态无法执行该操作")
@@ -417,11 +410,10 @@ class Station:
         self.stop = TerminalStop()
         self.action = action
         error = ""
-        result = None
         try:
             if action in ("startup", "task", "home", "enable"):
                 self.stop_report = None
-            result = self.perform(action, data)
+            self.perform(action, data)
         except (OperatorStop, Cancelled):
             error = self.stop.reason or self.camera_error or self.fault or "操作已停止"
         except Exception as e:
@@ -439,7 +431,7 @@ class Station:
                     self.fault = error + " 停止未确认或夹爪指令可能继续，请现场检查"
             self.action = ""
             self.stop = None
-        return dict(error=error, result=result, report=self.stop_report)
+        return dict(error=error, report=self.stop_report)
 
 
 def serve(pipe, heartbeat, cancel, frames, status, startup_heartbeat):
@@ -525,8 +517,6 @@ class Robot:
             self.pending = ""
             self.error = reply["error"]
             self.state["report"] = reply["report"]
-            if reply["result"]:
-                self.state["plan"] = reply["result"]
         if time.monotonic() - self.frame_time > 3 or not self.state.get("connected"):
             self.images = {}
             self.fps = 0

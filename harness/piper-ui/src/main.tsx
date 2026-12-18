@@ -35,7 +35,6 @@ const commands: Record<string, string> = {
   release: '释放控制',
   enable: '使能双臂',
   cameras: '重连相机',
-  preview_home: '回零预检',
   home: '机械回零',
   task: '运行任务',
 };
@@ -116,17 +115,25 @@ function Camera({role, label, robot: r}: {role: string; label: string; robot: Ro
 function Arms({robot: r}: {robot: Robot}) {
   return (
     <section className="panel arms">
+      <div className="heading">
+        <h3>
+          <Activity />
+          机械臂状态
+        </h3>
+      </div>
       {(['left', 'right'] as const).map((s) => {
         const a = r.view?.arms[s];
         return (
-          <div key={s}>
+          <div className="arm" key={s}>
             <div className="row">
               <b>{s === 'left' ? '左臂' : '右臂'}</b>
               <small>
                 {a?.channel} {a?.can}
               </small>
               <span className="grow" />
-              <small>{a ? (a.enabled ? '已使能' : a.powered ? '带电' : '未使能') : '未连接'}</small>
+              <span className={'badge' + (a?.enabled ? ' good' : '')}>
+                {a ? (a.enabled ? '已使能' : a.powered ? '带电' : '未使能') : '未连接'}
+              </span>
             </div>
             <p>
               TCP mm{' '}
@@ -145,7 +152,14 @@ function Arms({robot: r}: {robot: Robot}) {
             <p>
               夹爪 <span>{a ? (a.opening_m * 1000).toFixed(1) + ' mm' : '—'}</span>
             </p>
-            {a && <small>J1–6 °　{a.joints_rad.map((v) => ((v * 180) / Math.PI).toFixed(1)).join('　')}</small>}
+            <div className="joints">
+              {Array.from({length: 6}, (_, i) => (
+                <div key={i}>
+                  <small>J{i + 1}</small>
+                  {a ? ((a.joints_rad[i] * 180) / Math.PI).toFixed(1) + '°' : '—'}
+                </div>
+              ))}
+            </div>
           </div>
         );
       })}
@@ -161,7 +175,7 @@ function App() {
   const [error, fail] = useState(''),
     [notice, notify] = useState(''),
     [task, write] = useState(''),
-    [confirm, ask] = useState(''),
+    [confirm, ask] = useState<'' | 'enable' | 'release'>(''),
     [run, setRun] = useState<Run>();
   const [waiting, wait] = useState(false);
   const scroller = useRef<HTMLDivElement>(null);
@@ -292,18 +306,19 @@ function App() {
     ask('');
     send('stop');
   };
-  const confirmAction = async (key: string) => {
+  const execute = async (key: 'task' | 'home' | 'enable' | 'release') => {
     ask('');
     wait(true);
-    if (key === 'task') setRun(undefined);
-    const ok = await send(key, {confirmed: true, task, id: r.plan?.id});
-    if (ok && key === 'task') write('');
+    const ok = await send(key, key === 'task' ? {confirmed: true, task} : {confirmed: true});
+    if (ok && key === 'task') {
+      setRun(undefined);
+      write((current) => (current === task ? '' : current));
+    }
     wait(false);
   };
   const prompt: Record<string, string> = {
     release: '将关闭相机、停止控制线程并释放 CAN。电机和夹爪仍可能带电，请现场核对。',
     enable: '即将接管并使能双臂。请确认现场有人值守、急停可用，工作区安全。',
-    task: '任务将直接控制真机。请确认现场人员已就位，急停可用。',
   };
   return (
     <>
@@ -388,9 +403,11 @@ function App() {
               {['head', 'left_wrist', 'right_wrist'].map((role, i) => (
                 <Camera key={role} label={['头顶相机', '左腕相机', '右腕相机'][i]} role={role} robot={liveRobot} />
               ))}
+            </div>
+            <div className="workspace">
+              <Viewer view={liveRobot.view} plan={r.plan} />
               <Arms robot={liveRobot} />
             </div>
-            <Viewer view={online ? r.view : undefined} plan={r.plan} />
             <div className="lower">
               <section className="panel chat">
                 <div className="row heading">
@@ -404,6 +421,9 @@ function App() {
                 <div className="scroll" ref={scroller}>
                   <Conversation run={selectedRun} instruction={r.task} />
                 </div>
+                {(c.mode === 'remote' || (c.sam3 && c.remote_sam3)) && (
+                  <div className="warn">任务和图像将发送至所选远端服务。</div>
+                )}
                 <div className="composer">
                   <textarea
                     aria-label="任务指令"
@@ -414,7 +434,7 @@ function App() {
                   />
                   <div className="row">
                     <small>
-                      步数上限 {c.steps} · {c.sam3 ? 'SAM3 已启用' : '无 SAM3'}
+                      点击即控制真机 · 最多 {c.steps} 步 · {c.sam3 ? 'SAM3 已启用' : '无 SAM3'}
                     </small>
                     <span className="grow" />
                     <button
@@ -429,7 +449,7 @@ function App() {
                     <button
                       className="primary"
                       disabled={busy || halted || !r.enabled || !task.trim() || !r.images}
-                      onClick={() => ask('task')}
+                      onClick={() => execute('task')}
                     >
                       <Send />
                       执行任务
@@ -471,9 +491,9 @@ function App() {
                     <Power />
                     使能双臂
                   </button>
-                  <button disabled={busy || !r.enabled || halted} onClick={() => send('preview_home')}>
+                  <button disabled={busy || !r.enabled || !r.images || halted} onClick={() => execute('home')}>
                     <Home />
-                    回零预检
+                    直接回零
                   </button>
                   <button disabled={busy || !r.connected} onClick={() => send('cameras')}>
                     <RotateCcw />
@@ -483,14 +503,7 @@ function App() {
                     释放控制
                   </button>
                 </div>
-                {r.plan && r.home_id === r.plan.id && !busy && (
-                  <>
-                    <small className="warn">回零会先打开双爪。请确认双爪空载、路径无障碍。</small>
-                    <button className="primary" disabled={!r.enabled || halted} onClick={() => confirmAction('home')}>
-                      确认机械回零 · {r.plan.duration.toFixed(1)} s
-                    </button>
-                  </>
-                )}
+                <small className="home-note">回零会先打开双爪。请确认双爪空载、路径无障碍。</small>
                 <div className="row">
                   <h3>
                     <Server />
@@ -565,19 +578,10 @@ function App() {
               <ShieldCheck /> 确认{commands[confirm]}
             </h2>
             <p>{prompt[confirm]}</p>
-            {confirm === 'task' && (
-              <>
-                <strong>
-                  {model} · {c.steps} 步
-                </strong>
-                <pre>{task}</pre>
-                {(c.mode === 'remote' || c.remote_sam3) && <div className="warn">任务和图像将发送至所选远端服务。</div>}
-              </>
-            )}
             <div className="row">
               <span className="grow" />
               <button onClick={() => ask('')}>取消</button>
-              <button disabled={busy} className="primary" onClick={() => confirmAction(confirm)}>
+              <button disabled={busy} className="primary" onClick={() => execute(confirm)}>
                 确认{commands[confirm]}
               </button>
             </div>

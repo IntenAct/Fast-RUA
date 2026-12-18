@@ -260,6 +260,7 @@ main {
   padding: 22px;
 }
 .cameras,
+.workspace,
 .services,
 .lower,
 .settings,
@@ -270,13 +271,17 @@ main {
   gap: 16px;
 }
 .cameras {
-  grid-template-columns: repeat(3, minmax(0, 1fr)) minmax(245px, 0.86fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 .camera {
   position: relative;
   background: #e8ece6;
   padding: 0;
-  min-height: 210px;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+}
+.camera .empty {
+  min-height: 0;
 }
 .camera:hover:not(:disabled) {
   background: #e4eae3;
@@ -332,19 +337,62 @@ main {
   height: 27px;
   color: #92a69b;
 }
+.workspace {
+  margin: 16px 0;
+}
+.workspace .viewer {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+}
+.workspace .viewport,
+.workspace .empty {
+  flex: 1 0 auto;
+}
 .arms {
-  padding: 4px 17px;
+  display: grid;
+  grid-template-rows: auto 1fr 1fr;
 }
-.arms > div {
-  padding: 11px 0;
+.arms .heading {
+  padding: 18px;
 }
-.arms > div + div {
+.arm {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 5px;
+  padding: 14px 18px;
+  min-width: 0;
+}
+.arm + .arm {
   border-top: 1px solid var(--line);
 }
-.arms p {
+.arm p {
   display: flex;
   justify-content: space-between;
-  line-height: 1.7;
+  gap: 4px;
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+.joints {
+  display: grid;
+  grid-template-columns: repeat(6, 1fr);
+  gap: 4px;
+  margin-top: 4px;
+  padding: 6px 0;
+  border-radius: 8px;
+  background: #f3f7f4;
+  text-align: center;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.joints small {
+  display: block;
+  font-size: 11px;
+}
+.home-note {
+  margin-top: -6px;
+  color: #8b5a21;
 }
 .arms p span,
 .metrics,
@@ -429,8 +477,11 @@ canvas {
 .metrics {
   padding: 10px 18px;
 }
+.workspace,
 .lower {
   grid-template-columns: minmax(0, 1fr) minmax(350px, 30%);
+}
+.lower {
   align-items: start;
 }
 .chat {
@@ -664,9 +715,6 @@ main > .warn {
   min-height: 100vh;
 }
 @media (max-width: 1100px) {
-  .cameras {
-    grid-template-columns: 1fr 1fr;
-  }
   .services,
   .settings {
     grid-template-columns: 1fr;
@@ -680,8 +728,9 @@ main > .warn {
   header .wrap {
     gap: 8px;
   }
-  .camera {
-    min-height: 230px;
+  .workspace .legend {
+    order: 1;
+    width: 100%;
   }
 }
 @media (max-width: 860px) {
@@ -693,9 +742,22 @@ main > .warn {
   header .wrap {
     padding: 10px 0;
   }
+  .workspace,
   .lower,
   .history {
     grid-template-columns: 1fr;
+  }
+  .arms {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: auto 1fr;
+  }
+  .arms .heading {
+    grid-column: 1/-1;
+    padding: 12px 16px;
+  }
+  .arm + .arm {
+    border-top: 0;
+    border-left: 1px solid var(--line);
   }
   .controls {
     grid-row: 1;
@@ -714,6 +776,15 @@ main > .warn {
     margin-top: 14px;
   }
 }
+@media (max-width: 720px) {
+  .cameras {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+  .joints {
+    grid-template-columns: repeat(3, 1fr);
+  }
+}
 @media (max-width: 560px) {
   .brand {
     font-size: 16px;
@@ -727,24 +798,17 @@ main > .warn {
   .real {
     display: none;
   }
-  .cameras {
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
+  .arm {
+    padding: 12px 10px;
   }
-  .camera {
-    min-height: 142px;
+  .arm .row small {
+    order: 1;
+    width: 100%;
   }
-  .camera:first-child,
-  .arms {
-    grid-column: 1/-1;
-  }
-  .camera:first-child {
-    min-height: 220px;
-  }
-  .arms {
+  .arm p {
     display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 12px;
+    gap: 1px;
+    font-size: 12px;
   }
   .cam-top {
     top: 5px;
@@ -775,12 +839,6 @@ main > .warn {
   }
   .padded {
     padding: 15px;
-  }
-  .arms small {
-    font-size: 10px;
-  }
-  .arms p {
-    flex-wrap: wrap;
   }
   .history aside {
     max-height: 230px;

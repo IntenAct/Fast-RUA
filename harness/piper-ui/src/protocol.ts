@@ -20,7 +20,6 @@ export type IKPlan = {
   collision?: boolean;
 };
 export type Robot = {
-  home_id?: string;
   mode?: string;
   pending: string;
   stopping: boolean;
