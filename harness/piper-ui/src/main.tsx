@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import {api, authorize, names, titles, duration} from './protocol';
 import type {Robot, Settings, State, Run} from './protocol';
-import {Services, SettingsPage, HistoryPage, Conversation, status, InferenceControls} from './Panels';
+import {Services, SettingsPage, HistoryPage, Conversation, status, InferenceToggle} from './Panels';
 import Viewer from './Viewer';
 import './style.css';
 
@@ -542,9 +542,7 @@ function App() {
                     SAM3
                   </label>
                 </div>
-                <div className="actions">
-                  <InferenceControls {...common} disabled={busy} />
-                </div>
+                <InferenceToggle {...common} disabled={busy} />
                 {(c.mode === 'remote' || c.remote_sam3) && (
                   <button disabled={busy} onClick={() => send('check')}>
                     检查远端连接 {state.remote.model ? ' · 在线' : ''}

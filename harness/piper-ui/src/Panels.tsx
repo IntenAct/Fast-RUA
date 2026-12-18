@@ -81,28 +81,34 @@ function Logs({name}: {name: Name}) {
   );
 }
 
-export function InferenceControls({state, send, disabled}: Pick<Common, 'state' | 'send'> & {disabled: boolean}) {
+export function InferenceToggle({state, settings, send, disabled}: Common & {disabled: boolean}) {
+  const {config} = settings;
+  const [sending, setSending] = useState(false);
   const stopping = names.some((n) => state.services[n].busy === '停止中');
-  const canStop = state.working || names.some((n) => state.services[n].owned);
+  const managed = state.working || names.some((n) => state.services[n].owned);
+  const local = names.filter((n) => (n === 'sam3' ? config.sam3 && !config.remote_sam3 : config.mode === 'local'));
+  if (!managed && !local.length) return null;
+
+  const external = !managed && local.every((n) => state.services[n].ready);
+  const stop = managed || external;
+  const toggle = async () => {
+    setSending(true);
+    try {
+      await send('service', {name: 'all', action: stop ? 'stop' : 'start'});
+    } finally {
+      setSending(false);
+    }
+  };
   return (
-    <>
-      <button
-        className="primary"
-        disabled={disabled || state.working}
-        onClick={() => send('service', {name: 'all', action: 'start'})}
-      >
-        <Play />
-        启动推理服务
-      </button>
-      <button
-        disabled={disabled || !canStop || stopping}
-        title="仅停止工作台启动的本地 vLLM、网关和 SAM3"
-        onClick={() => send('service', {name: 'all', action: 'stop'})}
-      >
-        <Square />
-        {stopping ? '正在停止服务…' : '停止推理服务'}
-      </button>
-    </>
+    <button
+      className={stop ? '' : 'primary'}
+      disabled={disabled || sending || stopping || external}
+      title={external ? '外部服务由启动它的进程管理' : stop ? '仅停止工作台启动的本地服务' : '按当前配置启动推理服务'}
+      onClick={toggle}
+    >
+      {stop ? <Square /> : <Play />}
+      {stopping ? '正在停止服务…' : stop ? '停止推理服务' : '启动推理服务'}
+    </button>
   );
 }
 
@@ -119,7 +125,7 @@ export function Services({state, settings, send}: Common) {
           <RefreshCw />
           检查连接
         </button>
-        <InferenceControls state={state} send={send} disabled={disabled} />
+        <InferenceToggle state={state} settings={settings} send={send} disabled={disabled} />
       </div>
       <div className="services">
         {names.map((n) => {

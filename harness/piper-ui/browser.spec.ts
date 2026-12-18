@@ -36,9 +36,15 @@ test('automatic startup, services, saved settings and real three.js scene from r
   await expect(other.getByText(/确认没有其他控制页面/)).toBeVisible();
   await other.close();
   await expect(button('停止模型推理')).toBeDisabled();
-  await expect(button('停止推理服务')).toBeDisabled();
+  await expect(button('停止推理服务')).toHaveCount(0);
   await button('启动推理服务').click();
   await expect(page.getByText('Gateway · 运行中')).toBeVisible({timeout: 12000});
+  await expect(button('停止推理服务')).toBeEnabled();
+  await expect(button('启动推理服务')).toHaveCount(0);
+  await button('服务管理').click();
+  await expect(button('停止推理服务')).toBeEnabled();
+  await expect(button('启动推理服务')).toHaveCount(0);
+  await button('工作台').click();
   await page.getByLabel('任务指令').fill('等待模型回复');
   await button('执行任务').click();
   await expect(page.locator('.dialog')).toHaveCount(0);
@@ -55,7 +61,8 @@ test('automatic startup, services, saved settings and real three.js scene from r
   await button('停止推理服务').click();
   await expect(page.getByText('Gateway · 未启动')).toBeVisible();
   await expect(page.getByText('vLLM · 外部服务')).toBeVisible();
-  await expect(button('停止推理服务')).toBeDisabled();
+  await expect(button('停止推理服务')).toHaveCount(0);
+  await expect(button('启动推理服务')).toBeEnabled();
   await button('停止运动').click();
   await expect(page.getByText(/停止请求已发送/)).toBeVisible();
   await button('释放控制').first().click();
@@ -100,6 +107,8 @@ test('automatic startup, services, saved settings and real three.js scene from r
   await expect(button('连接设备')).toBeVisible();
   await button('服务管理').click();
   await expect(page.getByText('vLLM', {exact: true})).toBeVisible();
+  await expect(button('启动推理服务')).toBeEnabled();
+  await expect(button('停止推理服务')).toHaveCount(0);
   await button('系统设置').click();
   await page.getByLabel('最大步数').fill('123');
   await button('保存配置').click();
