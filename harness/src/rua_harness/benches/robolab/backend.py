@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .geometry import camera_in_robot, hexa_pose, fast_rua_rotation, pose
+from .geometry import camera_in_robot, hexa_pose, fast_rua_rotation
 from rua_harness.vision.wrist_image import rotate_rgbd_180
 from .table_height import raise_workspace, sample_table_height
 

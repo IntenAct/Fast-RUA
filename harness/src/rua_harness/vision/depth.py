@@ -13,7 +13,6 @@ and stands in for it where nothing is outlined.
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 
 import cv2

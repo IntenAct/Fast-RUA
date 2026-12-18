@@ -18,7 +18,7 @@ from .controller import MotionDisabled
 from .tcp import nominal_flange_tcp
 from .ik_preflight import IKPreflight
 from .robolab_controller import MAX_SPEED_M_S, MIN_SPEED_M_S
-from .tcp_path import TCPPath, TCPPathRejected, rigid, TRANSLATION_SPEED_CAP, reduced_waypoint_count
+from .tcp_path import TCPPath, TCPPathRejected, rigid, reduced_waypoint_count
 
 CALLS = ('goto', 'arc', 'gripper', 'home', 'wait', 'find', 'measure', 'to_world',
          'to_pixel', 'task', 'state', 'image', 'depth', 'look', 'camera', 'things')

@@ -14,7 +14,7 @@ from typing import Any
 from ..pose import shown_angles
 from ..session import ArmSession
 from . import protocol as P
-from .host import FINGER_STROKE_M, LiberoHost
+from .host import LiberoHost
 
 ROOT = Path(__file__).resolve().parents[4]
 SKILLS = ROOT / "skills" / "libero"

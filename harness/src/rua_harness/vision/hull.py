@@ -442,9 +442,24 @@ def _columns(space: _Space, sights: list[Sight], floor: float, top: float) -> _C
     return _Columns(x0, y0, cell, z0, LEVEL, start, end)
 
 
-def _column_rays(cols: _Columns, sights: list[Sight], box: np.ndarray, rays: int, outward: float = 0.0) -> list:
-    """Each view's outline rays sampled through the column grid:
-    (pixels, dirs, t, z, level, run start, run end)."""
+@dataclass
+class _ColumnRays:
+    """One view's outline rays and their samples through the column grid."""
+
+    directions: np.ndarray
+    t: np.ndarray
+    z: np.ndarray
+    level: np.ndarray
+    start: np.ndarray
+    end: np.ndarray
+
+    def standing_on(self, support: int) -> np.ndarray:
+        return (self.start >= 0) & (self.start <= support) & (self.level >= support)
+
+
+def _column_rays(
+    cols: _Columns, sights: list[Sight], box: np.ndarray, rays: int, outward: float = 0.0
+) -> list[_ColumnRays]:
     out = []
     step = min(cols.cell, cols.dz) * 0.8
     for s in sights:
@@ -460,36 +475,37 @@ def _column_rays(cols: _Columns, sights: list[Sight], box: np.ndarray, rays: int
         lv, st, en = lv.reshape(t.shape), st.reshape(t.shape), en.reshape(t.shape)
         inside = t <= tmax[:, None]
         st, en = np.where(inside, st, -1), np.where(inside, en, -1)
-        out.append((pix, dirs, t, pts[..., 2], lv, st, en))
+        out.append(_ColumnRays(dirs, t, pts[..., 2], lv, st, en))
     return out
 
 
-def _support_share(cols: _Columns, per_view: list) -> np.ndarray:
+def _support_share(cols: _Columns, per_view: list[_ColumnRays]) -> np.ndarray:
     """(views, levels): share of each view's rays that meet the columns standing on each level."""
     nl = cols.start.shape[0]
     shares = []
-    for pix, dirs, t, z, lv, st, en in per_view:
-        if not len(pix):
+    for view in per_view:
+        n = len(view.t)
+        if not n:
             shares.append(np.zeros(nl))
             continue
-        use = st >= 0
-        # a sample at level lv on a run from st backs every support in [st, lv]
-        diff = np.zeros((len(pix), nl + 1), np.int32)
-        r = np.broadcast_to(np.arange(len(pix))[:, None], t.shape)
-        np.add.at(diff, (r[use], st[use]), 1)
-        np.add.at(diff, (r[use], np.minimum(lv[use], nl - 1) + 1), -1)
+        use = view.start >= 0
+        # A sample backs every support between the run start and its level.
+        diff = np.zeros((n, nl + 1), np.int32)
+        r = np.broadcast_to(np.arange(n)[:, None], view.t.shape)
+        np.add.at(diff, (r[use], view.start[use]), 1)
+        np.add.at(diff, (r[use], np.minimum(view.level[use], nl - 1) + 1), -1)
         shares.append((np.cumsum(diff[:, :nl], axis=1) > 0).mean(axis=0))
     return np.array(shares)
 
 
-def _hang_share(cols: _Columns, per_view: list, sights: list[Sight], top: float) -> dict[str, float]:
+def _hang_share(cols: _Columns, per_view: list[_ColumnRays], sights: list[Sight], top: float) -> dict[str, float]:
     """Share of each view's rays that meet the columns hanging from the top level (free all the
     way up to it): what a rim explains of the outlines."""
     top_lv = int(round((top - cols.z0) / cols.dz))
     out = {}
-    for s, (pix, dirs, t, z, lv, st, en) in zip(sights, per_view):
-        hung = (en >= top_lv) & (lv <= top_lv)
-        out[s.cam] = round(float(hung.any(axis=1).mean()), 3) if len(pix) else 0.0
+    for s, view in zip(sights, per_view):
+        hung = (view.end >= top_lv) & (view.level <= top_lv)
+        out[s.cam] = round(float(hung.any(axis=1).mean()), 3) if len(hung) else 0.0
     return out
 
 
@@ -678,33 +694,33 @@ def _stand(space, sights, floor, cols, per_view, top_view=None):
     # looking straight down cannot tell: its rays run down the object's sides and leave the columns
     # wherever the grid happens to step outward, so only slanted cameras count when there are any.
     tops, slanted = {}, []
-    inside = [(st >= 0) & (st <= support) & (lv >= support) for pix, dirs, t, z, lv, st, en in per_view]
-    for s, (pix, dirs, t, z, lv, st, en) in zip(sights, top_view or per_view):
-        solid = (st >= 0) & (st <= support) & (lv >= support)
+    for s, view in zip(sights, top_view or per_view):
+        solid = view.standing_on(support)
         meets = solid.any(axis=1)
         if meets.sum() >= 12:
-            low = np.where(solid, z, np.inf).min(axis=1)[meets]
+            low = np.where(solid, view.z, np.inf).min(axis=1)[meets]
             tops[s.cam] = float(np.quantile(low, TOP_SHARE))
-            if _slant_deg(dirs[meets]) >= TOP_SLANT_DEG:
+            if _slant_deg(view.directions[meets]) >= TOP_SLANT_DEG:
                 slanted.append(s.cam)
     if not tops:
         return None
     top = max(tops[c] for c in (slanted or tops))
     pts_all, by_view, explained = [], [], {}
-    for s, (pix, dirs, t, z, lv, st, en), solid in zip(sights, per_view, inside):
-        if not len(pix):
+    for s, view in zip(sights, per_view):
+        if not len(view.t):
             explained[s.cam] = 0.0
             continue
-        solid = solid & (z <= top + 1e-6)
-        explained[s.cam] = round(float(solid.any(axis=1).mean()), 3)
+        solid = view.standing_on(support) & (view.z <= top + 1e-6)
+        meets = solid.any(axis=1)
+        explained[s.cam] = round(float(meets.mean()), 3)
         first = np.argmax(solid, axis=1)
-        rows = np.nonzero(solid.any(axis=1) & (first > 0))[0]
+        rows = np.nonzero(meets & (first > 0))[0]
         if not len(rows):
             continue
         # The grid is coarse: from its first hit, walk on with exact checks to the first point
         # that really stands on the support, then refine between it and the point before.
-        origin, d = s.camera.position, dirs[rows]
-        t0 = t[rows, first[rows]]
+        origin, d = s.camera.position, view.directions[rows]
+        t0 = view.t[rows, first[rows]]
         fine = 0.0005
         steps = t0[:, None] + fine * np.arange(WALK)[None, :]
         cand = origin + d[:, None, :] * steps[..., None]
@@ -712,7 +728,7 @@ def _stand(space, sights, floor, cols, per_view, top_view=None):
         found = j >= 0
         rows, d, j, steps = rows[found], d[found], j[found], steps[found]
         hi_t = steps[np.arange(len(j)), j]
-        lo_t = np.where(j > 0, hi_t - fine, t[rows, first[rows] - 1])
+        lo_t = np.where(j > 0, hi_t - fine, view.t[rows, first[rows] - 1])
         for _ in range(3):
             mid = 0.5 * (lo_t + hi_t)
             good = _stands(space, origin + d * mid[:, None], support_z, top)

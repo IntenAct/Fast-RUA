@@ -93,7 +93,7 @@ class Base:
     def __init__(self, sim, controller):
         self.sim = sim
         self.controller = controller
-        m, d = sim.model, sim.data
+        m = sim.model
         ids = [m.joint(name).id for name in BASE_JOINTS]
         self.qpos = np.array([m.jnt_qposadr[j] for j in ids])
         self.dof = np.array([m.jnt_dofadr[j] for j in ids])

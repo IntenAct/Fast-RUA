@@ -32,7 +32,7 @@ from ..motion.chain import arm_chain
 from ..motion.pose import rotation_of
 from ..motion.rig import ROBODOJO
 from ..robot.results import Mask, MaskList, Spot, Thing
-from ..state import CAMERAS, ArmReading, Snapshot
+from ..state import ArmReading, Snapshot
 from ..world import ARM_BASES, ARMS, GRASP_REACH, TABLE_Z
 from . import hull
 from .cameras import HEIGHT, WIDTH, WRIST_FOCAL, WRIST_MOUNT, Camera, cameras_for, check_cam, wrist_pose
@@ -40,7 +40,7 @@ from .depth import level_depth
 from .matching import (MAX_PICTURE_SHARE, MIN_PIXELS, Matcher, colour_gap, colour_of, iou, parts)
 from .robotmask import fingers_mask, label_name, robot_labels, robot_mask
 from .sam3_client import Sam3Client, Sam3Error, Sam3Unavailable
-from .spots import ON_ROBOT_PATCH, mm_per_pixel_on_plane, on_plane, pixel_of
+from .spots import ON_ROBOT_PATCH, on_plane, pixel_of
 
 #: Text prompts: outlines scoring below this are dropped.
 TEXT_MIN_SCORE = 0.25

@@ -56,7 +56,8 @@ class RoboLabController(DroidController):
                 raise MotionDisabled('Controller deployment does not allow gripper motion')
         floor = guard.minimum_ee_z if guard.enabled else None
         reference = guard.reference_f_t_ee if guard.enabled else s['F_T_EE']
-        path = TCPPath(s['base_T_ee'], target, flange_tcp, s['F_T_EE'], speed, closure, floor, reference)
+        # Validate locally before sending the path parameters to the controller.
+        TCPPath(s['base_T_ee'], target, flange_tcp, s['F_T_EE'], speed, closure, floor, reference)
         args = [np.asarray(target).tolist(), np.asarray(flange_tcp).tolist(),
                 s['F_T_EE'].tolist(), speed, closure, floor, reference.tolist()]
         try:

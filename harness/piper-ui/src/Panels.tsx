@@ -17,7 +17,7 @@ import {
   Images,
 } from 'lucide-react';
 import {api, names, titles, duration} from './protocol';
-import type {Name, State, Settings, Config, Run, Service} from './protocol';
+import type {Name, State, Settings, Run, Service} from './protocol';
 import Viewer from './Viewer';
 
 export function status(s: Service) {
