@@ -63,9 +63,14 @@ test('automatic startup, services, saved settings and real three.js scene from r
   await button('确认使能双臂').click();
   await expect(page.getByText('已使能 · 保持姿态')).toBeVisible();
   await button('回零预检').click();
-  await page.getByRole('button', {name: /确认机械回零 ·/}).click();
-  await expect(page.getByText(/将先打开双爪/)).toBeVisible();
-  await button('取消').click();
+  await expect(page.getByText(/回零会先打开双爪/)).toBeVisible();
+  const home = page.getByRole('button', {name: /确认机械回零 ·/});
+  const response = page.waitForResponse('**/api/home', {timeout: 5000});
+  await home.click();
+  await expect(page.locator('.dialog')).toHaveCount(0);
+  expect((await response).ok()).toBe(true);
+  await expect(page.getByText('已使能 · 保持姿态')).toBeVisible();
+  await expect(home).toHaveCount(0);
   await button('释放控制').first().click();
   await button('确认释放控制').click();
   await expect(button('连接设备')).toBeVisible();

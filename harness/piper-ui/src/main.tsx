@@ -292,8 +292,7 @@ function App() {
     ask('');
     send('stop');
   };
-  const confirmAction = async () => {
-    const key = confirm;
+  const confirmAction = async (key: string) => {
     ask('');
     wait(true);
     if (key === 'task') setRun(undefined);
@@ -304,7 +303,6 @@ function App() {
   const prompt: Record<string, string> = {
     release: '将关闭相机、停止控制线程并释放 CAN。电机和夹爪仍可能带电，请现场核对。',
     enable: '即将接管并使能双臂。请确认现场有人值守、急停可用，工作区安全。',
-    home: '将先打开双爪，再执行已预检的机械回零轨迹。请确认双爪空载，路径上没有障碍物。',
     task: '任务将直接控制真机。请确认现场人员已就位，急停可用。',
   };
   return (
@@ -486,9 +484,12 @@ function App() {
                   </button>
                 </div>
                 {r.plan && r.home_id === r.plan.id && !busy && (
-                  <button className="primary" onClick={() => ask('home')}>
-                    确认机械回零 · {r.plan.duration.toFixed(1)} s
-                  </button>
+                  <>
+                    <small className="warn">回零会先打开双爪。请确认双爪空载、路径无障碍。</small>
+                    <button className="primary" disabled={!r.enabled || halted} onClick={() => confirmAction('home')}>
+                      确认机械回零 · {r.plan.duration.toFixed(1)} s
+                    </button>
+                  </>
                 )}
                 <div className="row">
                   <h3>
@@ -576,7 +577,7 @@ function App() {
             <div className="row">
               <span className="grow" />
               <button onClick={() => ask('')}>取消</button>
-              <button disabled={busy} className="primary" onClick={confirmAction}>
+              <button disabled={busy} className="primary" onClick={() => confirmAction(confirm)}>
                 确认{commands[confirm]}
               </button>
             </div>
