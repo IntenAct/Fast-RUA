@@ -1,6 +1,9 @@
 """HTTPS UI test fixture. Uses isolated records and no physical devices."""
 
+import asyncio
 import json
+import os
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -11,7 +14,7 @@ from aiohttp import web
 
 from rua_harness.real.piper.cameras import Frame
 from rua_harness.real.piper.web import __main__ as launcher
-from rua_harness.real.piper.web import robot, server, settings
+from rua_harness.real.piper.web import robot, server, services, settings
 
 
 class TestWorkers:
@@ -37,11 +40,48 @@ class TestStation(robot.Station):
 
 
 def offline_worker(*args):
+    settings.RUNS = Path(os.environ["TEST_PIPER_RUNS"])
     with (
         patch.object(robot, "Station", TestStation),
         patch("rua_harness.real.piper.cameras.RealSenseWorkers", TestWorkers),
     ):
         robot.serve(*args)
+
+
+def install_test_model(app, config):
+    """Let the normal gateway submit one slow request and observe upstream cancellation."""
+    status = {"requests": 0, "disconnected": False}
+
+    async def models(request):
+        return web.json_response({"data": [{"id": config["model"]}]})
+
+    async def generate(request):
+        await request.read()
+        status["requests"] += 1
+        if status["requests"] > 1:
+            return web.json_response({"model": config["model"], "choices": []})
+        while request.transport and not request.transport.is_closing():
+            await asyncio.sleep(0.04)
+        status["disconnected"] = True
+        return web.Response()
+
+    async def inference(request):
+        return web.json_response(status)
+
+    async def model_service(app):
+        model = web.Application(client_max_size=16 << 20)
+        model.router.add_get("/v1/models", models)
+        model.router.add_post("/v1/chat/completions", generate)
+        runner = web.AppRunner(model, shutdown_timeout=1)
+        await runner.setup()
+        try:
+            await web.TCPSite(runner, "127.0.0.1", config["vllm_port"]).start()
+            yield
+        finally:
+            await runner.cleanup()
+
+    app.cleanup_ctx.append(model_service)
+    app.router.add_get("/test/inference", inference)
 
 
 def main():
@@ -50,8 +90,20 @@ def main():
         settings.CONFIG = root / "config.json"
         settings.PRIVATE = launcher.PRIVATE = root
         settings.RUNS = root / "runs"
+        os.environ["TEST_PIPER_RUNS"] = str(settings.RUNS)
+        os.environ["PYTHON_BIN"] = sys.executable
+        services.LOGS = root / "logs"
         config = settings.defaults()
-        config.update(web_port=28842, vllm_port=28843, gateway_port=28844, sam3_port=28845)
+        config.update(
+            web_port=28842,
+            vllm_port=28843,
+            gateway_port=28844,
+            sam3_port=28845,
+            sam3=False,
+            remote="",
+            remote_sam3="",
+            model_path=str(root / "no-model"),
+        )
         settings.save(config)
         records = settings.results(config) / "piper-example"
         records.mkdir(parents=True)
@@ -77,8 +129,10 @@ def main():
                     file=f,
                 )
         robot.serve = offline_worker
+        app = server.application(server.Console(auto_start=True))
+        install_test_model(app, config)
         web.run_app(
-            server.application(server.Console(auto_start=True)),
+            app,
             host="127.0.0.1",
             port=config["web_port"],
             ssl_context=launcher.tls(["127.0.0.1"]),

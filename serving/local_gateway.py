@@ -1,10 +1,13 @@
 """Local OpenAI-compatible capture gateway forwarding harness episodes to a local Fast-RUA vLLM server."""
 import argparse
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import asyncio
 import json
-from pathlib import Path
+import socket
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
 import httpx
 
 
@@ -12,6 +15,30 @@ def write_json(path: Path, data):
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
     tmp.replace(path)
+
+
+async def forward_until_disconnect(connection, upstream, body, timeout):
+    """Close this request's upstream connection when the task stops waiting."""
+    async with httpx.AsyncClient(trust_env=False, timeout=timeout) as client:
+        loop = asyncio.get_running_loop()
+        request = asyncio.create_task(client.post(upstream, json=body))
+
+        def check_peer():
+            loop.remove_reader(connection)
+            try:
+                if connection.recv(1, socket.MSG_PEEK):
+                    return  # Another request, not EOF.
+            except OSError:
+                pass
+            request.cancel()
+
+        loop.add_reader(connection, check_peer)
+        try:
+            return await request
+        except asyncio.CancelledError:
+            return None
+        finally:
+            loop.remove_reader(connection)
 
 
 def main():
@@ -25,6 +52,7 @@ def main():
     ap.add_argument("--top-p", type=float, default=1.0)
     ap.add_argument("--enable-thinking", action="store_true", default=False)
     ap.add_argument("--timeout", type=float, default=600.0)
+    ap.add_argument("--cancel-on-disconnect", action="store_true", help="Abort the upstream request on client EOF")
     args = ap.parse_args()
 
     args.records_dir.mkdir(parents=True, exist_ok=True)
@@ -76,7 +104,17 @@ def main():
                     folder.mkdir(parents=True, exist_ok=True)
 
                 write_json(folder / "request.json", body)
-                resp = client.post(args.upstream, json=body)
+                if args.cancel_on_disconnect:
+                    resp = asyncio.run(forward_until_disconnect(self.connection, args.upstream, body, client.timeout))
+                    if resp is None:
+                        write_json(folder / "result.json", {
+                            "path": self.path,
+                            "status": "cancelled",
+                            "seconds": round(time.monotonic() - started, 3),
+                        })
+                        return
+                else:
+                    resp = client.post(args.upstream, json=body)
                 try:
                     data = resp.json()
                 except Exception:

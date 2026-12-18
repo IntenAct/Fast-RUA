@@ -125,6 +125,7 @@ class Console:
             robot=robot.state
             | dict(
                 pending=robot.pending,
+                stopping=robot.pending == "task" and robot.cancel.is_set(),
                 error=robot.error,
                 images=bool(robot.images),
                 fps=robot.fps,

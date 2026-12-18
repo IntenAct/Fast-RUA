@@ -62,15 +62,17 @@ def test_services_owned_and_external(config, monkeypatch):
         assert s.state(config)["gateway"]["ready"] and not s.processes
         kill = Mock()
         monkeypatch.setattr(services.os, "killpg", kill)
-        await s.close()
+        await s.run("all", "stop", config)
+        assert s.state(config)["vllm"]["ready"]
         kill.assert_not_called()
         s.processes["gateway"] = SimpleNamespace(pid=123, returncode=None, wait=AsyncMock())
         s.running["gateway"] = config.copy()
         s.health["gateway"] = True
-        assert not s.state(config)["gateway"]["ready"]
+        assert s.state(config)["gateway"]["ready"]
         assert s.state(config | {"gateway_port": 22442})["gateway"]["pending"]
         await s.close()
         kill.assert_called_once_with(123, services.signal.SIGTERM)
+        assert not s.state(config)["gateway"]["ready"] and s.state(config)["vllm"]["ready"]
 
     asyncio.run(run())
 
@@ -186,7 +188,7 @@ def test_station_retains_control_across_episodes(station, config, monkeypatch, t
         assert record["end"] == "finish" and record["cells"] and record["images"]
         assert record["instruction"] == f"test {i}"
     assert st.execute("release", {})["error"] == ""
-    assert not st.controller and not st.hw
+    assert not st.controller and not st.hw and not st.episode
 
 
 def test_no_startup_endpoint(config):

@@ -81,6 +81,31 @@ function Logs({name}: {name: Name}) {
   );
 }
 
+export function InferenceControls({state, send, disabled}: Pick<Common, 'state' | 'send'> & {disabled: boolean}) {
+  const stopping = names.some((n) => state.services[n].busy === '停止中');
+  const canStop = state.working || names.some((n) => state.services[n].owned);
+  return (
+    <>
+      <button
+        className="primary"
+        disabled={disabled || state.working}
+        onClick={() => send('service', {name: 'all', action: 'start'})}
+      >
+        <Play />
+        启动推理服务
+      </button>
+      <button
+        disabled={disabled || !canStop || stopping}
+        title="仅停止工作台启动的本地 vLLM、网关和 SAM3"
+        onClick={() => send('service', {name: 'all', action: 'stop'})}
+      >
+        <Square />
+        {stopping ? '正在停止服务…' : '停止推理服务'}
+      </button>
+    </>
+  );
+}
+
 export function Services({state, settings, send}: Common) {
   const [name, select] = useState<Name>('vllm');
   const cmd = (name: string, action: string) => send('service', {name, action});
@@ -94,14 +119,7 @@ export function Services({state, settings, send}: Common) {
           <RefreshCw />
           检查连接
         </button>
-        <button className="primary" disabled={disabled || state.working} onClick={() => cmd('all', 'start')}>
-          <Play />
-          启动推理服务
-        </button>
-        <button disabled={disabled} onClick={() => cmd('all', 'stop')}>
-          <Square />
-          全部停止
-        </button>
+        <InferenceControls state={state} send={send} disabled={disabled} />
       </div>
       <div className="services">
         {names.map((n) => {
@@ -428,7 +446,12 @@ export function Conversation({run, instruction}: {run?: Run; instruction?: strin
         )}
         {run?.end && (
           <p className="outcome">
-            <CheckCircle /> {run.end} · {run.finish?.status} {run.finish?.summary}
+            <CheckCircle /> {run.end === 'operator_stop' ? '任务已人工停止' : run.end}{' '}
+            {run.finish && (
+              <>
+                · {run.finish.status} {run.finish.summary}
+              </>
+            )}
           </p>
         )}
         {run?.errors?.map((e, i) => (

@@ -3,6 +3,7 @@ test('automatic startup, services, saved settings and real three.js scene from r
   page,
   context,
 }, testInfo) => {
+  test.setTimeout(50000);
   const errors: string[] = [];
   page.on('response', (res) => {
     if (res.status() >= 400) errors.push(res.status() + ' ' + res.url());
@@ -21,6 +22,27 @@ test('automatic startup, services, saved settings and real three.js scene from r
   await other.goto('/');
   await expect(other.getByText(/确认没有其他控制页面/)).toBeVisible();
   await other.close();
+  await expect(button('停止模型推理')).toBeDisabled();
+  await expect(button('停止推理服务')).toBeDisabled();
+  await button('启动推理服务').click();
+  await expect(page.getByText('Gateway · 运行中')).toBeVisible({timeout: 12000});
+  await page.getByLabel('任务指令').fill('等待模型回复');
+  await button('执行任务').click();
+  await button('确认运行任务').click();
+  const inference = async () => (await page.request.get('/test/inference')).json();
+  await expect.poll(inference, {timeout: 10000}).toMatchObject({requests: 1});
+  await expect(button('停止推理服务')).toBeDisabled();
+  await button('停止模型推理').click();
+  await expect.poll(inference).toMatchObject({disconnected: true});
+  await expect(page.getByText('任务已人工停止')).toBeVisible();
+  await expect(page.getByText('已使能 · 保持姿态')).toBeVisible();
+  await expect(button('停止模型推理')).toBeDisabled();
+  const next = await page.request.post('http://127.0.0.1:28844/v1/chat/completions', {data: {messages: []}});
+  expect(next.status()).toBe(200);
+  await button('停止推理服务').click();
+  await expect(page.getByText('Gateway · 未启动')).toBeVisible();
+  await expect(page.getByText('vLLM · 外部服务')).toBeVisible();
+  await expect(button('停止推理服务')).toBeDisabled();
   await button('停止运动').click();
   await expect(page.getByText(/停止请求已发送/)).toBeVisible();
   await button('释放控制').first().click();

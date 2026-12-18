@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import {api, authorize, names, titles, duration} from './protocol';
 import type {Robot, Settings, State, Run} from './protocol';
-import {Services, SettingsPage, HistoryPage, Conversation, status} from './Panels';
+import {Services, SettingsPage, HistoryPage, Conversation, status, InferenceControls} from './Panels';
 import Viewer from './Viewer';
 import './style.css';
 
@@ -256,7 +256,8 @@ function App() {
         notify('配置已保存');
       }
       if (path === 'check') notify('连接检查完成，请查看服务状态');
-      if (path === 'stop') notify('停止请求已发送，请核对机械臂状态');
+      if (path === 'stop')
+        notify(running ? '已请求停止模型推理和当前任务，请核对机械臂状态' : '停止请求已发送，请核对机械臂状态');
       return true;
     } catch (e) {
       fail((e as Error).message);
@@ -419,6 +420,15 @@ function App() {
                     </small>
                     <span className="grow" />
                     <button
+                      className={running ? 'stop' : ''}
+                      disabled={!running || r.stopping}
+                      title="结束当前任务并请求停止运动，保留推理服务"
+                      onClick={stop}
+                    >
+                      <Square />
+                      {r.stopping ? '正在停止推理…' : '停止模型推理'}
+                    </button>
+                    <button
                       className="primary"
                       disabled={busy || halted || !r.enabled || !task.trim() || !r.images}
                       onClick={() => ask('task')}
@@ -518,12 +528,9 @@ function App() {
                     SAM3
                   </label>
                 </div>
-                <button
-                  disabled={busy || state.working}
-                  onClick={() => send('service', {name: 'all', action: 'start'})}
-                >
-                  启动推理服务
-                </button>
+                <div className="actions">
+                  <InferenceControls {...common} disabled={busy} />
+                </div>
                 {(c.mode === 'remote' || c.remote_sam3) && (
                   <button disabled={busy} onClick={() => send('check')}>
                     检查远端连接 {state.remote.model ? ' · 在线' : ''}

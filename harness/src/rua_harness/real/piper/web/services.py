@@ -218,8 +218,8 @@ class Services:
                 except TimeoutError:
                     os.killpg(p.pid, signal.SIGKILL)
                     await p.wait()
-        self.processes.pop(name, None)
-        self.health[name] = False
+        if self.processes.pop(name, None) is not None:
+            self.health[name] = False
         self.jobs.pop(name, None)
         self.errors.pop(name, None)
 

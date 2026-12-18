@@ -23,6 +23,7 @@ export type Robot = {
   home_id?: string;
   mode?: string;
   pending: string;
+  stopping: boolean;
   action?: string;
   fault?: string;
   camera_error?: string;

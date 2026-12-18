@@ -224,6 +224,7 @@ class Station:
         self.disconnect_cameras()
         self.fault = self.camera_error = ""
         self.home = self.plan = None
+        self.episode = None  # The completed session also references the shared controller.
         self.last_frame = 0
 
     def prepare(self):
