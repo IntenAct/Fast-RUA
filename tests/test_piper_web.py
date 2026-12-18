@@ -273,6 +273,17 @@ def test_manual_enable_diagnostic(station, monkeypatch):
     assert "left camera failure" in station.fault == result["error"]
 
 
+def test_task_stop_preserves_controller_fault(station, monkeypatch, caplog):
+    reason = "fr: Stale or future feedback, packet ages (ms) {'driver_4': 103.61}"
+    station.controller = Mock(gripper_in_flight=False)
+    station.controller.stop_owned_execution.return_value = dict(confirmed=False, status="FAULT", error=reason)
+    monkeypatch.setattr(station, "task", Mock())
+    result = station.execute("task", dict(task="test", config={}))
+    assert not result["report"]["confirmed"]
+    assert reason in station.fault == result["error"]
+    assert "停止未确认" in station.fault and reason in caplog.text
+
+
 def test_preview_reports_folded_joint_angles(station):
     station.hw.positions["left"] = (0, -0.035, 0.03, 0, 0, 0, 0.9)
     assert any("left" in b and "J2 -2.01°" in b for b in station.snapshot()["blockers"])

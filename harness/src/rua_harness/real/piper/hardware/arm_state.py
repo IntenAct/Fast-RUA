@@ -117,6 +117,7 @@ class FeedbackReader:
         self.previous_grip = None
         self.offset = time.monotonic() - time.time()
         self.last_stamps = None
+        self.last_read = None
 
     def _timestamps(self, stamps, now, offset):
         # Each stream can straddle a wall-clock step independently. Keep the raw
@@ -144,7 +145,19 @@ class FeedbackReader:
                 ages[name] = round((now - stamp) * 1000, 2)
             samples.append((raw, min(stamp, now), anchor))
         if ages:
-            raise FeedbackError(f"{self.config.channel}: Stale or future feedback, packet ages (ms) {ages}")
+            # A delayed receiver also ages the fast streams. Report their range
+            # even when only the slower drive status packets crossed the limit.
+            others = [
+                (now - stamp) * 1000
+                for name, (_, stamp, _) in zip(self.PACKETS, samples, strict=True)
+                if name not in ages
+            ]
+            detail = f"timeout={self.timeout * 1000:g} ms"
+            if others:
+                detail += f", other packets={min(others):.2f}..{max(others):.2f} ms"
+            if self.last_read is not None:
+                detail += f", last successful read={(now - self.last_read) * 1000:.2f} ms ago"
+            raise FeedbackError(f"{self.config.channel}: Stale or future feedback, packet ages (ms) {ages} ({detail})")
         return samples
 
     def _fresh(self, age):
@@ -205,6 +218,7 @@ class FeedbackReader:
         if not observe:
             self.offset = offset
             self.last_stamps = samples
+            self.last_read = now
             self.previous_grip = grip_stamp, opening, speed
         return state
 

@@ -2,6 +2,7 @@
 """piper station and RUA tool poses and bounded numerical IK."""
 
 import threading
+import time
 from dataclasses import dataclass
 
 import numpy as np
@@ -33,6 +34,8 @@ class Kinematics:
     """Solve at the TCP using PEAR's bounded multistart search and analytic log Jacobian."""
 
     MAX_WRIST_CHANGE_RAD = 1.9
+    IK_CPU_SLICE_S = 0.005
+    CAN_YIELD_S = 0.0005
 
     def __init__(self, robot_config):
         import pinocchio as pin
@@ -125,8 +128,16 @@ class Kinematics:
 
         geometry = self.robot_config.geometry
         lo, hi = self.robot_config.arms[arm].task_bounds
+        # Dense multistart searches compete with both Python CAN decoders.
+        # Count planning thread CPU across successive solves, including short ones.
+        live = self.robot_config.backend == "socketcan"
+        if live and not hasattr(self._local, "yield_at"):
+            self._local.yield_at = time.thread_time() + self.IK_CPU_SLICE_S
 
         def residual(x):
+            if live and time.thread_time() >= self._local.yield_at:
+                time.sleep(self.CAN_YIELD_S)
+                self._local.yield_at = time.thread_time() + self.IK_CPU_SLICE_S
             pose = self.pose(arm, x)
             return np.r_[10 * (pose[:3, 3] - position), self.pin.log3(pose[:3, :3] @ rotation.T), 1.0e-4 * (x - q)]
 

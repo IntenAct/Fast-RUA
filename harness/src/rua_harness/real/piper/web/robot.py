@@ -361,7 +361,9 @@ class Station:
             try:
                 data = self.snapshot()
             except Exception as e:
-                self.fault = self.fault or str(e)
+                if not self.fault:
+                    self.fault = str(e) or type(e).__name__
+                    logging.error("[piper] %s", self.fault)
                 data = {}
             episode = self.episode
             data.update(
@@ -428,7 +430,11 @@ class Station:
                 self.stop_report = self.controller.stop_owned_execution()
                 self.stop_report["gripper"] = self.controller.gripper_in_flight
                 if not self.stop_report["confirmed"] or self.stop_report["gripper"]:
-                    self.fault = error + " 停止未确认或夹爪指令可能继续，请现场检查"
+                    reason = self.stop_report.get("error") or self.fault
+                    if reason and reason not in error:
+                        error = f"{error} {reason}".strip()
+                    self.fault = error = f"停止未确认或夹爪指令可能继续，请现场检查。{error}"
+                    logging.error("[piper] %s", error)
             self.action = ""
             self.stop = None
         return dict(error=error, report=self.stop_report)
