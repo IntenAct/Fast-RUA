@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 from rua_harness.benches.armhost import ARM_CALLS
-from rua_harness.kernel.host import CallFailed
+from rua_harness.kernel.host import CallFailed, Stop
 from rua_harness.real.piper import __main__ as cli
 from rua_harness.real.piper import session as piper_session
 from rua_harness.real.piper.calibration import Board, save_verification
@@ -32,8 +32,9 @@ from rua_harness.real.piper.motion.planner import Planner
 from rua_harness.real.piper.proxy import Robot
 from rua_harness.real.piper.session import DualArmEpisode, DualArmSession
 from rua_harness.robot.proxy import Robot as DualArmRobot
+from rua_harness.robot.results import Thing
 from rua_harness.runtime.card import system_prompt
-from rua_harness.runtime.llm import GatewayError
+from rua_harness.runtime.llm import Gateway, GatewayError, Reply
 
 ROOT = Path(__file__).resolve().parents[1]
 SIM = CONFIG_DIR / "piper.simulated.yaml"
@@ -191,6 +192,7 @@ def test_grip_measured_width_and_home_preserves_aperture(host):
     host.home()
     assert host.state().left.gripper == 0.8 and host.state().left.goal == 0
     assert host.gripper("left", "open").holding is False
+    assert host.released_arms == {"left"}
 
 
 def test_stuck_fully_open_is_unknown_not_a_grasp(host):
@@ -200,6 +202,205 @@ def test_stuck_fully_open_is_unknown_not_a_grasp(host):
     assert result.holding is None and result.width_m == pytest.approx(0.1)
     assert host.state().right.holding is None and not host.state().right.holding_known
     assert any("jam" in note for note in result.notes)
+
+
+def test_possible_thin_grasp_is_unknown_in_grip_and_status(host):
+    host.step_limit = 100
+    host.controller.hw.obstruction["left"] = 0.009
+    grip = host.gripper("left", "close")
+    assert grip.holding is None and grip.width_m == pytest.approx(0.0009)
+    assert "possible_thin_object" in str(grip) and "jam" not in str(grip)
+    left = host.state().left
+    assert left.holding is None and not left.holding_known
+    assert "holding=None" in str(left) and "holding=None" in str(grip)
+    assert host.motion_stats["unconfirmed_grasps"] == 1
+    assert host.goto("left", (0.32, 0.10, 0.14), pitch=70, yaw=0, path="swing", dry_run=True).ok
+    assert host.gripper("left", "open").holding is False
+    assert host.state().left.holding is False
+    assert host.released_arms == {"left"}
+
+
+def test_unconfirmed_close_records_feedback_without_restricting_motion(host):
+    host.step_limit = 100
+    grip = host.gripper("left", "close")
+    assert grip.holding is False and host.motion_stats["unconfirmed_grasps"] == 1
+    assert host.arc("left", [0, 0.309, 0], 5, axis="z", dry_run=True).ok
+    target = dict(xyz=(0.32, 0.10, 0.14), pitch=70, yaw=0, path="swing")
+    move = host.dispatch("goto", ("left",), target)
+    assert move.ok and move.moved and move.path == "swing"
+    assert host.state().left.goal == 0
+    host.gripper("left", "open")
+    assert not host.released_arms
+
+
+def test_low_object_preview_distinguishes_reachable_hover_from_grasp(host):
+    # Recorded open hover and first paper measurement from the 20:12 run.
+    q = (-1.08289, 2.043414, -1.560115, 0.862402, 1.125563, -1.698188, 1.0)
+    right = host.states["right"]
+    host.controller = SimpleNamespace(
+        snapshot=lambda: ({"left": SimpleNamespace(position=q), "right": right}, (*q, *right.position))
+    )
+    host.read_state()
+    paper = Thing(
+        1,
+        "paper",
+        True,
+        center_xyz=(0.3488, -0.007, -0.0068),
+        top=0.0005,
+        size=(0.0646, 0.0485, 0.0145),
+        on_z=-0.014,
+        grip_yaw=14,
+        step=0,
+    )
+    host.scene = Mock()
+    host.scene.measure.return_value = paper
+    host.scene.things.return_value = [paper]
+    measured = str(host.measure("paper"))
+    assert "top Z=0.0005 m, table Z=-0.0100 m" in measured
+    assert "dry_run=True" in measured
+    assert not paper.notes
+    args = dict(arm="left", xyz=(0.349, -0.007, 0.045), pitch=60, yaw=14, dry_run=True)
+    move = host.goto(**args)
+    assert move.ok and not move.moved and move.target[2] == 0.045
+    assert "above measured top" in str(move) and "pitch=90" in str(move)
+    assert "-0.0025" in host.preview_reminder
+    descent = host.goto(
+        "left", (0.349, -0.007, -0.0025), pitch=90, yaw=14, roll=0, path="line", gentle=True, dry_run=True
+    )
+    assert descent.ok and host.config.geometry.table_z < descent.at[2] < paper.top
+    assert "Hover only" not in str(descent)
+    paper.warning = "unreliable surface depth"
+    uncertain = str(host.goto(**args))
+    assert "Depth uncertain" in uncertain and "robot.goto" not in uncertain
+    paper.step = -1
+    assert "dry_run=True" not in str(host.measure("paper"))
+    assert "Hover only" not in str(host.goto(**args))
+    assert host.step == 0
+
+
+def test_rejected_preview_is_not_executed_or_counted_as_an_attempt(host, monkeypatch):
+    plan = Mock(wraps=host.planner.plan_goto)
+    monkeypatch.setattr(host.planner, "plan_goto", plan)
+    args = ("left", (0.32, 0.1, 0.14))
+    options = dict(pitch=90, yaw=0, path="swing")
+    preview = host.dispatch("goto", args, dict(options, dry_run=True))
+    assert not preview.ok and "J5 upper limit" in preview.notes[0]
+    assert any("pitch=70" in hint for hint in preview.alternatives)
+    with pytest.raises(CallFailed, match="Already rejected in preview") as exc:
+        host.dispatch("goto", args, options)
+    assert all(hint in exc.value.text for hint in preview.alternatives)
+    assert plan.call_count == 1
+    assert host.dispatch("goto", args, dict(options, pitch=70, dry_run=True)).ok
+    assert host.motion_stats["unreachable_previews"] == host.motion_stats["refused"] == 1
+    assert not any(host.controller.hw.writes.values())
+
+
+def test_repeated_preview_batches_warn_without_moving_or_stopping(host, monkeypatch):
+    host.step_limit = 100
+    plan = Mock(wraps=host.planner.plan_goto)
+    monkeypatch.setattr(host.planner, "plan_goto", plan)
+    for count in range(1, 7):
+        for pitch in (90, 85):
+            result = host.goto("left", (0.32, 0.1, 0.14), pitch=pitch, yaw=0, path="swing", dry_run=True)
+            assert not result.ok and result.alternatives
+            if count >= 2:
+                assert f"Same failed preview {count} times" in str(result)
+            if count >= 5:
+                assert "stuck" in str(result)
+    assert plan.call_count == 2
+    assert not host.over and host.motion_stats["refused"] == 0
+    assert host.step == 0 and not any(host.controller.hw.writes.values())
+    host.goto("left", by=(0, 0, 0.02), path="line")
+    result = host.goto("left", (0.32, 0.1, 0.14), pitch=90, yaw=0, path="swing", dry_run=True)
+    assert plan.call_count == 4 and "Same failed preview" not in str(result)
+
+
+def test_unprinted_preview_feedback_reaches_model_once(host, context_episode, monkeypatch):
+    episode = context_episode
+    episode.session = SimpleNamespace(host=host, step=0)
+
+    def cell(self, code):
+        move = host.arc("left", [0, 0.309, 0], 180, dry_run=True)
+        return str(move) if code == "print" else "(no output)"
+
+    monkeypatch.setattr(piper_session.OperatorEpisode, "_cell", cell)
+    assert "arc waypoint only" in episode._cell("assign")
+    assert "Same failed preview 2 times" in episode._cell("assign")
+    assert episode._cell("print").count("Same failed preview 3 times") == 1
+
+
+@pytest.mark.parametrize("angles", [[60, 60, 60], [60, 75, 60, 75, 60], [30, 40, 50, 60, 70, 80]])
+def test_stalled_motions_stop_even_with_observations_and_previews(host, angles):
+    args = ("right", (0.33, -0.019, -0.1))
+    for pitch in angles[:-1]:
+        with pytest.raises(CallFailed):
+            host.dispatch("goto", args, {"pitch": pitch})
+        host.dispatch("state", (), {})
+        assert not host.dispatch("goto", args, {"pitch": pitch, "dry_run": True}).ok
+    with pytest.raises(Stop, match="without progress"):
+        host.dispatch("goto", args, {"pitch": angles[-1]})
+    with pytest.raises(Stop):
+        host.dispatch("gripper", ("right", "open"), {})
+    assert host.over and host.step == 0 and not any(host.controller.hw.writes.values())
+    assert host.motion_stats["refused"] == len(angles)
+
+
+def test_stalled_script_records_diagnostics_and_stops_kernel(tmp_path):
+    script = tmp_path / "repeated.py"
+    script.write_text(
+        "for _ in range(10):\n"
+        '    try: robot.goto("right", (0.389, -0.167, 0.260), pitch=60, yaw=0)\n'
+        "    except NotExecuted: pass\n"
+        'robot.gripper("left", "close")\n'
+    )
+    out = subprocess.run(command(script, tmp_path), capture_output=True, text=True, env=environment(), timeout=20)
+    result = json.loads(next(tmp_path.glob("piper-*/result.json")).read_text())
+    assert out.returncode != 0 and result["step"] == 0
+    assert result["motion_diagnostics"]["refused"] == 3
+    assert "without progress" in result["motion_diagnostics"]["stop_reason"]
+    assert result["errors"] and result["robot_calls"] == {"goto": 3}
+
+
+def test_release_check_requires_decision_before_another_cell(tmp_path, monkeypatch):
+    session = DualArmSession(load_config(mock=True), "put both objects into the box")
+    episode = DualArmEpisode(session, cli.EpisodeSettings(api_key_file=""), tmp_path)
+    place = ("python", {"code": "robot.gripper('right','close')\nrobot.gripper('right','open')"})
+    extra_move = ("python", {"code": "robot.home()"})
+    decisions = [
+        [place, extra_move],
+        [extra_move],
+        [("continue_task", {"reason": "The second object is still outside."}), extra_move],
+        [place],
+        [("finish", {"status": "done", "summary": "Both objects are inside."}), extra_move],
+    ]
+    seen = []
+
+    def ask(self, messages, tools, **kwargs):
+        session.controller.hw.obstruction["right"] = 0.57
+        seen.append(([t["function"]["name"] for t in tools], messages[-1]))
+        calls = [{"function": {"name": name, "arguments": args}} for name, args in decisions[len(seen) - 1]]
+        return Reply("", calls, "tool_calls", {})
+
+    monkeypatch.setattr(Gateway, "ask", ask)
+    episode.run()
+    result = json.loads((episode.rec.dir / "result.json").read_text())
+    assert result["end"] == "finish" and result["finish"]["status"] == "done" and not result["errors"]
+    assert result["success"] is None and result["robot_calls"] == {"gripper": 4}
+    assert result["cells"] == 2
+    for i in (0, 3):
+        assert seen[i][0] == ["python", "finish"]
+    for i in (1, 2, 4):
+        assert seen[i][0] == ["finish", "continue_task"]
+    for i in (1, 4):
+        message = seen[i][1]
+        assert message["role"] == "user" and message["content"][-1]["type"] == "image_url"
+        assert "after release" in message["content"][-2]["text"]
+    events = [json.loads(line) for line in (episode.rec.dir / "events.jsonl").read_text().splitlines()]
+    assert [e["kind"] for e in events if e["kind"].startswith("release_")] == [
+        "release_check",
+        "release_continue",
+        "release_check",
+    ]
 
 
 def test_bad_finish_never_executes_code_and_only_accepts_a_corrected_report():
@@ -218,6 +419,20 @@ def test_bad_finish_never_executes_code_and_only_accepts_a_corrected_report():
     assert not episode.finish
     submit("finish", {"status": "done", "summary": "Verified."})
     assert episode.finish == {"status": "done", "summary": "Verified."}
+
+
+def test_release_check_cannot_resume_with_empty_reason_or_code(context_episode):
+    episode = context_episode
+    episode.finish = None
+    episode._review_turn = episode.turns - 1
+    episode._cell = Mock(side_effect=AssertionError("motion during review"))
+    for args in ({"reason": " "}, {"reason": "second object", "code": "robot.home()"}):
+        fn = {"name": "continue_task", "arguments": json.dumps(args)}
+        assert episode._answer_inner({"function": fn}) == piper_session.RELEASE_CHECK
+    with pytest.raises(ValueError, match="Invalid release check"):
+        episode._answer_inner({"function": {"name": "python", "arguments": '{"code":"robot.home()"}'}})
+    episode._cell.assert_not_called()
+    assert episode.finish is None
 
 
 def command(script, folder):

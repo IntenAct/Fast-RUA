@@ -172,6 +172,23 @@ def test_cancel_brakes_instead_of_finishing_plan(setup):
     assert loop._trajectory.input.current_velocity == [0.0] * 14
 
 
+@pytest.mark.parametrize(
+    "width_m, force_n, expected",
+    [
+        (0.0009, -0.309, "possible_thin_object"),
+        (0.0005, 0.2, "possible_thin_object"),
+        (0.0001, 0.061, "closed_without_confirmed_object"),
+        (0.0001, -0.309, "closed_without_confirmed_object"),
+        (0.0009, 0.061, "closed_without_confirmed_object"),
+    ],
+)
+def test_closed_gripper_distinguishes_possible_thin_object(setup, width_m, force_n, expected):
+    _, hw, loop = setup
+    opening = width_m / hw.config.arms["left"].gripper_max_m
+    state = SimpleNamespace(position=(opening,), effort=(force_n,))
+    assert loop._grip_outcome("left", 1.0, 0.0, state, None) == expected
+
+
 def test_resistance_and_cancelled_open_preserve_previous_evidence(setup):
     p, hw, loop = setup
     hw.obstruction["left"] = 0.8

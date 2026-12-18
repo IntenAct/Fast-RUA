@@ -14,6 +14,7 @@ from itertools import product
 import numpy as np
 from scipy.interpolate import BSpline
 
+from ....benches.pose import angles_of, rotation_of
 from ....geometry import angle_between, exp_so3, homogeneous, slerp
 from ..config import MotionLimits
 from ..frames import finger_flip
@@ -21,6 +22,16 @@ from ..joint.trajectory import JointMove
 from ..layout import LAYOUT, selected_arms
 from .collision import CollisionChecker
 from .kinematics import Kinematics
+
+
+class IKFailure(ValueError):
+    """No continuous IK solution for the requested endpoint or path."""
+
+    def __init__(self, reason, alternatives=()):
+        self.reason = reason
+        self.alternatives = tuple(alternatives)
+        extra = ". Path checked: " + "; ".join(self.alternatives) if self.alternatives else ""
+        super().__init__(reason + extra)
 
 
 def arm_slice(arm):
@@ -166,9 +177,9 @@ class Planner:
             last = points[-1]
             result = self.kin.solve_ik(arm, last[sl], pose)
             if not result.ok:
-                raise ValueError(f"{label} stopped at {fraction:.1%} of requested increment: {result.reason}")
+                raise IKFailure(f"{label} stopped at {fraction:.1%} of requested increment: {result.reason}")
             if max(abs(result.q - last[sl])) > 0.35:
-                raise ValueError(f"Discontinuous IK branch at {fraction:.1%}, try a waypoint")
+                raise IKFailure(f"Discontinuous IK branch at {fraction:.1%}, try a waypoint")
             point = last.copy()
             point[sl] = result.q
             points.append(point)
@@ -177,16 +188,47 @@ class Planner:
     def _check(self, path):
         self.checker.check_trajectory(path, self.limits.acceleration)
 
-    def _ik_hint(self, arm, start, target):
-        """Probe a smaller increment only after failure. It still needs ordinary path planning."""
-        before = self.pose(arm, start)
+    @staticmethod
+    def _ik_candidates(before, target, contact):
+        xyz = target[:3, 3]
+        angles = angles_of(target[:3, :3])
+        pitch, yaw, roll = angles
+        for delta in (-10, -15, -20, -25, -30, 10):
+            if -90 <= pitch + delta <= 90:
+                yield "same position", xyz, (pitch + delta, yaw, roll)
+        for y in dict.fromkeys((0, yaw - 15, yaw + 15)):
+            if y != yaw:
+                yield "same position", xyz, (pitch, y, roll)
+        # Contact permission is tied to the measured position.
+        if contact:
+            return
+        for dz in (0.03, -0.03):
+            yield "different height", xyz + [0, 0, dz], angles
         for fraction in (0.75, 0.5, 0.25, 0.125):
             xyz = before[:3, 3] + fraction * (target[:3, 3] - before[:3, 3])
             rotation = slerp(before[:3, :3], target[:3, :3], fraction)
-            result = self.kin.solve_ik(arm, start[arm_slice(arm)], homogeneous(rotation, xyz))
-            if result.ok and np.linalg.norm(result.q - start[arm_slice(arm)]) > 1e-6:
-                return f"IK succeeded at {fraction:.1%} of this increment. Preview that shorter path first."
-        return "Try a different approach angle or an intermediate pose."
+            yield "waypoint only", xyz, angles_of(rotation)
+
+    def _ik_hints(self, arm, start, target, contact, preview):
+        before = self.pose(arm, start)
+        hints = []
+        for label, xyz, angles in self._ik_candidates(before, target, contact):
+            # Validate the exact numbers returned to the caller, including rounded waypoints.
+            xyz = xyz.round(6)
+            if xyz[2] < self.config.geometry.table_z:
+                continue
+            pose = homogeneous(rotation_of(*angles), xyz)
+            if np.allclose(pose, before, atol=1e-6) or np.allclose(pose, target, atol=1e-6):
+                continue
+            try:
+                plan = preview(pose)
+            except ValueError:
+                continue
+            p, y, r = (v or 0 for v in angles)
+            hints.append(f"{label} xyz={tuple(xyz.tolist())}, pitch={p:g}, yaw={y:g}, roll={r:g} ({plan.kind})")
+            if len(hints) == 3:
+                break
+        return hints
 
     def _cartesian_path(self, arm, start, target, kind, gentle, fallback, goal_q):
         before = self.pose(arm, start)
@@ -229,6 +271,22 @@ class Planner:
 
     def plan_arc(self, arm, q_current, center, turn, *, speed=None, grip=None, measured_opening=None):
         start = tuple(LAYOUT.vector(q_current))
+        try:
+            return self._checked_arc(arm, start, center, turn, speed, grip, measured_opening)
+        except IKFailure as exc:
+            hints = []
+            for fraction in (0.75, 0.5, 0.25, 0.125):
+                try:
+                    plan = self._checked_arc(arm, start, center, turn * fraction, speed, grip, measured_opening)
+                except ValueError:
+                    continue
+                xyz = self.pose(arm, plan.goal)[:3, 3].round(6)
+                hints.append(f"arc waypoint only, angle * {fraction:g}, xyz={tuple(xyz.tolist())}")
+                if len(hints) == 3:
+                    break
+            raise IKFailure(exc.reason, hints) from None
+
+    def _checked_arc(self, arm, start, center, turn, speed, grip, measured_opening):
         before = self.pose(arm, start)
         angle = float(np.linalg.norm(turn))
         length = float(np.linalg.norm(np.cross(turn, before[:3, 3] - center)))
@@ -263,6 +321,7 @@ class Planner:
         contact=False,
         allow_flip=False,
         measured_opening=None,
+        suggest=True,
     ):
         start = tuple(LAYOUT.vector(q_current))
         target = np.asarray(target_pose, float).copy()
@@ -272,12 +331,25 @@ class Planner:
             raise ValueError("path must be line, swing or auto")
         if target[2, 3] < self.config.geometry.table_z:
             raise ValueError("Requested TCP below the table")
-        sl = arm_slice(arm)
-        result = self.kin.solve_ik(arm, start[sl], target, allow_finger_flip=allow_flip)
-        if not result.ok:
-            raise ValueError(f"{arm} IK: {result.reason}. {self._ik_hint(arm, start, target)}")
+
+        def checked(pose, flip=False):
+            result = self.kin.solve_ik(arm, start[arm_slice(arm)], pose, allow_finger_flip=flip)
+            if not result.ok:
+                raise IKFailure(f"{arm} IK: {result.reason}")
+            return self._checked_goto(arm, start, pose, result, path, grip, gentle, contact, measured_opening)
+
+        try:
+            return checked(target, allow_flip)
+        except IKFailure as exc:
+            if not suggest:
+                raise
+            hints = self._ik_hints(arm, start, target, contact, checked)
+            raise IKFailure(exc.reason, hints) from None
+
+    def _checked_goto(self, arm, start, target, result, path, grip, gentle, contact, measured_opening):
         notes = []
         if result.flipped:
+            target = target.copy()
             target[:3, :3] = finger_flip(target[:3, :3])
             notes.append("Used the symmetric 180° finger flip.")
         scope = nullcontext()
@@ -287,14 +359,17 @@ class Planner:
         with scope:
             kinds = ("line", "swing") if path == "auto" else (path,)
             failures = []
+            failure_type = ValueError
             for kind in kinds:
                 try:
                     curve, extra = self._cartesian_path(arm, start, target, kind, gentle, bool(failures), result.q)
                     break
                 except ValueError as exc:
+                    if isinstance(exc, IKFailure):
+                        failure_type = IKFailure
                     failures.append(f"{kind}: {exc}")
             else:
-                raise ValueError(" / ".join(failures))
+                raise failure_type(" / ".join(failures))
         goal = tuple(curve.at_time(curve.duration)[0])
         plan = MotionPlan(start, goal, (curve,), kind, self.control.step_s, tuple(notes + extra), result.flipped)
         return plan if grip is None else self.with_grip(plan, arm, grip, measured_opening)
@@ -340,7 +415,7 @@ class Planner:
                     if lift:
                         pose = self.pose(arm, q)
                         pose[2, 3] += lift
-                        part = self.plan_goto(arm, q, pose, path="line")
+                        part = self.plan_goto(arm, q, pose, path="line", suggest=False)
                         paths.extend(part.paths)
                         q = part.goal
                         notes.append(f"Raised {arm} by {100 * lift:.0f} cm before home.")

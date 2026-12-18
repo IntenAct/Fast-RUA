@@ -18,9 +18,9 @@ from __future__ import annotations
 import math
 import time
 from collections import OrderedDict
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from typing import Callable
 
 import cv2
 import numpy as np
@@ -198,8 +198,10 @@ class _Candidate:
 
 class DepthScene:
     def __init__(self, url: str, *, cams: list[str], check_cam: Callable[[str], str], log=None,
-                 client: Sam3Client | None = None, closing_yaw: Callable = closing_yaw_robocasa):
+                 client: Sam3Client | None = None, closing_yaw: Callable = closing_yaw_robocasa,
+                 table_z: float | None = None):
         self.log = log or (lambda event: None)
+        self.table_z = table_z
         self.sam = client or Sam3Client(url)
         try:
             health = self.sam.health()
@@ -489,26 +491,42 @@ class DepthScene:
             notes.append(f"other '{text}' seen: {listed}{more}")
         return self._from_candidates(pick, text, text=text, masks=masks, notes=notes, keep_id=keep_id)
 
-    def _outline_at(self, view: DepthView, px) -> _Candidate | None:
+    def _table_patch(self, points: np.ndarray) -> bool:
+        """Reject broad point-prompted patches near the calibrated table, not small thin objects."""
+        if self.table_z is None or not len(points):
+            return False
+        lo, hi = np.percentile(points, [LOW_Q, HIGH_Q], axis=0)
+        return (max(hi[:2] - lo[:2]) >= 0.20 and min(hi[:2] - lo[:2]) >= 0.10
+                and lo[2] >= self.table_z - 0.015 and hi[2] <= self.table_z + 0.015)
+
+    def _outline_at(self, view: DepthView, px, reference=None) -> _Candidate | None:
         """The best outline SAM3 gives for a point prompt that covers the pixel itself."""
         h, w = view.depth.shape
         xi, yi = int(round(float(px[0]))), int(round(float(px[1])))
         if not (0 <= xi < w and 0 <= yi < h):
             return None
-        best = None
-        for seg in self.segment(view, points=[(float(px[0]), float(px[1]))]):
+        segments = self.segment(view, points=[(float(px[0]), float(px[1]))])
+        for seg in sorted(segments, key=lambda s: -s.score):
             m = parts(seg.mask)
             area = int(np.count_nonzero(m))
-            if area < MIN_PIXELS or area > MAX_PICTURE_SHARE * m.size or not seg.mask[yi, xi]:
+            if area < MIN_PIXELS or area > MAX_PICTURE_SHARE * m.size or not m[yi, xi]:
                 continue
-            if best is None or seg.score > best.score:
-                best = _Candidate(view, m, float(seg.score))
-        if best is not None:
-            best.points = view.points(best.pixels)
-        return best
+            points = view.points(m)
+            if self._table_patch(points):
+                continue
+            candidate = _Candidate(view, m, float(seg.score), points)
+            if reference is not None:
+                center, span = reference
+                # A large background mask must not expand its own matching radius.
+                if not len(points) or candidate.span > 1.5 * span + 0.02:
+                    continue
+                if np.linalg.norm(candidate.middle - center) > max(SAME_M, SAME_SHARE * span):
+                    continue
+            return candidate
+        return None
 
     def _more_views(self, cands: list[_Candidate], allowed: list[str], label: str, *,
-                    center: np.ndarray | None = None) -> tuple[list[_Candidate], dict[str, Mask]]:
+                    center: np.ndarray | None = None, prior_span=0.0) -> tuple[list[_Candidate], dict[str, Mask]]:
         """The same object in the other cameras: SAM3 prompted at the pixel where its middle (or
         ``center``) appears there, kept when the outline's points lie around the same place."""
         if center is None:
@@ -517,16 +535,18 @@ class DepthScene:
             center = np.median(np.concatenate([c.points for c in cands if len(c.points)]), axis=0)
         views = self.views(allowed)
         have = {c.view.cam for c in cands}
-        span = max([c.span for c in cands] + [0.0])
+        span = max([c.span for c in cands] + [prior_span])
+        reference = (center, span) if self.table_z is not None and span > 0 else None
         found, masks = list(cands), {}
         todo = [views[c] for c in allowed if c in views and c not in have]
         pixels = {v.cam: v.camera.pixel(center) for v in todo}
-        jobs = {v.cam: self._pool.submit(self._outline_at, v, pixels[v.cam]) for v in todo if pixels[v.cam] is not None}
+        jobs = {v.cam: self._pool.submit(self._outline_at, v, pixels[v.cam], reference)
+                for v in todo if pixels[v.cam] is not None}
         for cam, job in jobs.items():
             cand = job.result()
             if cand is None or cand.middle is None:
                 continue
-            if float(np.linalg.norm(cand.middle - center)) > max(SAME_M, SAME_SHARE * max(span, cand.span)):
+            if reference is None and np.linalg.norm(cand.middle - center) > max(SAME_M, SAME_SHARE * max(span, cand.span)):
                 continue
             found.append(cand)
             masks[cam] = self.register(cand.view, cand.pixels, label, cand.score,
@@ -535,7 +555,9 @@ class DepthScene:
 
     def _by_place(self, center: np.ndarray, allowed: list[str], label: str, *, keep_id: int | None,
                   text: str | None = None) -> Thing:
-        cands, masks = self._more_views([], allowed, label, center=center)
+        prior = self.records.get(keep_id) if self.table_z is not None else None
+        span = float(np.linalg.norm(prior.thing.size)) if prior and prior.thing.size else 0.0
+        cands, masks = self._more_views([], allowed, label, center=center, prior_span=span)
         if not cands:
             return Thing(id=0, label=label, found=False, why_missing="nothing is outlined where it was (it may have "
                          "moved): measure it by words or at a pixel")
@@ -568,24 +590,12 @@ class DepthScene:
             x, y = float(xy[0]), float(xy[1])
         except (TypeError, ValueError, IndexError):
             raise Refused("measure((cam, (x, y))): (x, y) is a pixel") from None
-        xi, yi = int(round(x)), int(round(y))
-        best = None
-        for seg in self.segment(view, points=[(x, y)]):
-            m = parts(seg.mask)
-            area = int(np.count_nonzero(m))
-            h, w = m.shape
-            if area < MIN_PIXELS or area > MAX_PICTURE_SHARE * m.size or not (0 <= yi < h and 0 <= xi < w) \
-                    or not seg.mask[yi, xi]:
-                continue
-            if best is None or seg.score > best[1]:
-                best = (m, float(seg.score))
+        first = self._outline_at(view, (x, y))
         label = f"at ({x:.0f}, {y:.0f})"
-        if best is None:
+        if first is None:
             return Thing(id=0, label=label, found=False, why_missing=f"SAM3 outlines no object at ({x:.0f}, {y:.0f}) "
-                         f"in {cam}")
-        mask = self.register(view, best[0], label, best[1], {"points": [(x, y)], "labels": [1]})
-        first = _Candidate(view, best[0], best[1])
-        first.points = view.points(best[0])
+                         f"in {cam}. Pick an interior pixel or describe its colour and shape.")
+        mask = self.register(view, first.pixels, label, first.score, {"points": [(x, y)], "labels": [1]})
         cands, masks = self._more_views([first], allowed, label)
         return self._from_candidates(cands, label, masks={cam: mask, **masks})
 
@@ -603,6 +613,9 @@ class DepthScene:
                          why_missing="the outline has no depth readings off the robot (it may be on the robot or "
                          "too near the camera)")
         pts = np.concatenate(clouds)
+        if text is None and self._table_patch(pts):
+            return Thing(id=0, label=label, found=False, masks=masks, frame_ids=_frame_ids(masks),
+                         why_missing="wide outline at table height. Check the mask and pick an interior pixel.")
         thing = self._thing(pts, label, masks, cands, notes, keep_id)
         self.records[thing.id] = _Record(thing, pts, text)
         return thing

@@ -9,7 +9,7 @@ from rua_harness.benches.pose import rotation_of
 from rua_harness.geometry import homogeneous
 from rua_harness.real.piper.config import load_config
 from rua_harness.real.piper.motion.collision import CollisionChecker, CollisionError
-from rua_harness.real.piper.motion.planner import Planner, deviations
+from rua_harness.real.piper.motion.planner import IKFailure, Planner, deviations
 
 ZERO = ((0.0,) * 6 + (1.0,)) * 2
 
@@ -44,6 +44,55 @@ def near_table(planner, z):
     result = planner.kin.solve_ik("left", np.zeros(6), target)
     assert result.ok
     return (*result.q, *ZERO[6:]), planner.kin.frames.world_to_station_point(target[:3, 3])
+
+
+def test_wrist_hint_does_not_recommend_an_unsafe_path(planner, monkeypatch):
+    target = homogeneous(rotation_of(90, 0, 0), [0.32, 0.1, 0.14])
+    checked = []
+
+    def blocked(path):
+        checked.append(path)
+        raise ValueError("blocked path")
+
+    monkeypatch.setattr(planner, "_check", blocked)
+    with pytest.raises(IKFailure, match="J5 upper limit") as exc:
+        planner.plan_goto("left", ZERO, target, path="swing")
+    assert checked and not exc.value.alternatives
+
+
+def test_plain_ik_failure_returns_three_checked_poses_at_box(planner):
+    # Right arm after lifting in the paper ball episode, with a closed gripper.
+    start = (*ZERO[:7], 0.865369, 1.727283, -1.641133, -0.424534, 1.001487, 0.695374, 0.0)
+    xyz = (0.55, 0.035, 0.24)
+    target = homogeneous(rotation_of(50, 17, 0), xyz)
+    with pytest.raises(IKFailure) as exc:
+        planner.plan_goto("right", start, target)
+    assert exc.value.reason == "right IK: No continuous solution"
+    assert len(exc.value.alternatives) == 3
+    for pitch, hint in zip((35, 30, 25), exc.value.alternatives):
+        assert f"same position xyz={xyz}, pitch={pitch}, yaw=17, roll=0" in hint
+        plan = planner.plan_goto("right", start, homogeneous(rotation_of(pitch, 17, 0), xyz))
+        assert plan.kind == "line"
+
+    outside = homogeneous(rotation_of(50, 17, 0), (0.8, 0.035, 0.24))
+    with pytest.raises(IKFailure) as exc:
+        planner.plan_goto("right", start, outside)
+    assert exc.value.alternatives and all("waypoint only xyz=" in h for h in exc.value.alternatives)
+    with pytest.raises(IKFailure) as exc:
+        planner.plan_goto("right", start, outside, contact=True)
+    assert not exc.value.alternatives
+
+
+def test_arc_ik_failure_checks_shorter_arcs(planner):
+    center = np.array([0.0, 0.309, 0.0])
+    turn = np.r_[0.0, 0.0, np.pi]
+    with pytest.raises(IKFailure) as exc:
+        planner.plan_arc("left", ZERO, center, turn)
+    assert len(exc.value.alternatives) == 3
+    for fraction, hint in zip((0.75, 0.5, 0.25), exc.value.alternatives):
+        plan = planner.plan_arc("left", ZERO, center, turn * fraction)
+        xyz = tuple(planner.pose("left", plan.goal)[:3, 3].round(6).tolist())
+        assert f"arc waypoint only, angle * {fraction:g}, xyz={xyz}" in hint
 
 
 def test_contact_only_allows_selected_nearby_finger_padding(planner):

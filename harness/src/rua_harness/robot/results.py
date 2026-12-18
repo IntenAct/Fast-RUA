@@ -103,6 +103,8 @@ class Grip:
         elif self.goal <= 0.05:
             if self.holding:
                 state = f"closed on something ~{100 * self.width_m:.1f} cm wide (holding)"
+            elif self.holding is None and self.opening < 0.95:
+                state = f"holding=None (uncertain, gap {1000 * self.width_m:.1f} mm)"
             elif self.holding is None:
                 state = f"the fingers did not close (still ~{100 * self.width_m:.1f} cm apart)"
             else:
@@ -334,8 +336,11 @@ class ArmStatus:
     def __repr__(self) -> str:
         p, y, r = self.angles
         if self.goal <= 0.05:
-            grip = ("closed, holding" if self.holding else "closed fully (empty, or something thin)"
-                    if self.holding is not None else "closed, but the fingers stayed about fully open (blocked?)")
+            if self.holding is None:
+                grip = ("closed, but the fingers stayed about fully open (blocked?)" if self.gripper >= 0.95
+                        else "holding=None (uncertain)")
+            else:
+                grip = "closed, holding" if self.holding else "closed fully (empty, or something thin)"
         else:
             grip = f"open {self.gripper:.2f}"
         home = "home" if self.home_dist_m < 0.01 and self.home_turn_deg < 3 else \

@@ -65,6 +65,28 @@ FINISH_REMINDER = (
     "with status and summary only. Keep the final pose. Do not repeat completed motions."
 )
 
+RELEASE_CHECK = (
+    "Check the latest pictures against the entire task. If the requested result is visible, "
+    "call finish(status='done', summary=...) now. For placement, the object can protrude above "
+    "the rim. Do not regrasp, adjust the view or return home just to confirm a visible result. "
+    "Only if a required condition is missing or obscured, call continue_task with a specific reason. "
+    "Python is unavailable during this check."
+)
+
+CONTINUE_TASK = {
+    "type": "function",
+    "function": {
+        "name": "continue_task",
+        "description": "Resume on the next turn only if a required part of the task remains unmet or unseen.",
+        "parameters": {
+            "type": "object",
+            "properties": {"reason": {"type": "string", "description": "Which required outcome is missing and why?"}},
+            "required": ["reason"],
+            "additionalProperties": False,
+        },
+    },
+}
+
 
 def compact_diagnostics(messages):
     """Shorten repeated planner notes in the wire copy only. Keep the latest tool result verbatim."""
@@ -93,10 +115,21 @@ def compact_diagnostics(messages):
     return compact if saved > 0 else messages
 
 
+def _tool_arguments(fn):
+    try:
+        args = json.loads(fn["arguments"])
+    except (ValueError, TypeError):
+        return {}
+    return args if isinstance(args, dict) else {}
+
+
 class DualArmEpisode(OperatorEpisode):
     finishing = False
     _report_attempts = 0
     _compact_history = False
+    _review_turn = None
+    _resume_after = None
+    _review_errors = 0
 
     def _ask_model(self, messages):
         if self._compact_history:
@@ -131,25 +164,43 @@ class DualArmEpisode(OperatorEpisode):
         # A malformed final report still ends the action phase. Never dispatch
         # code supplied as a finish argument or let a repair move the robot.
         fn = call["function"]
+        if self.finish is None and not self.finishing and fn["name"] != "finish":
+            if self._review_turn is not None:
+                return self._review_answer(fn)
+            if self._resume_after is not None and self.turns == self._resume_after:
+                return "Not run. Wait for the next reply before using Python."
         if fn["name"] == "finish" and self.finish is None:
             self.finishing = True
             self.tools = [tool for tool in self.tools if tool["function"]["name"] == "finish"]
-            try:
-                args = json.loads(fn["arguments"])
-            except (ValueError, TypeError):
-                args = None
+            args = _tool_arguments(fn)
             valid = self.tools[0]["function"]["parameters"]["properties"]["status"]["enum"]
             if (
-                not isinstance(args, dict)
-                or set(args) != {"status", "summary"}
-                or args.get("status") not in valid
-                or not isinstance(args.get("summary"), str)
+                set(args) != {"status", "summary"}
+                or args["status"] not in valid
+                or not isinstance(args["summary"], str)
                 or not args["summary"].strip()
             ):
                 return self._report_error()
         elif self.finishing and self.finish is None:
             return self._report_error()
         return super()._answer_inner(call)
+
+    def _review_answer(self, fn):
+        # Do not accept a decision bundled with the release, before the fresh pictures.
+        if self.turns == self._review_turn:
+            return RELEASE_CHECK
+        if fn["name"] == "continue_task":
+            args = _tool_arguments(fn)
+            if set(args) == {"reason"} and isinstance(args["reason"], str) and args["reason"].strip():
+                self.rec.event({"kind": "release_continue", "turn": self.turns, "reason": args["reason"]})
+                self.tools = self.session.tools()
+                self._review_turn = None
+                self._resume_after = self.turns
+                return "Python is available next turn. Address only the missing requirement."
+        self._review_errors += 1
+        if self._review_errors > 2:
+            raise ValueError("Invalid release check after two corrections. No further actions were executed.")
+        return RELEASE_CHECK
 
     def _report_error(self):
         self._report_attempts += 1
@@ -162,8 +213,28 @@ class DualArmEpisode(OperatorEpisode):
         )
 
     def _cell(self, code):
+        host = self.session.host
+        host.preview_reminder = ""
         answer = super()._cell(code)
-        if self.s.script or not self.session.step:
+        if self.s.script:
+            return answer
+        # A cell may assign a preview to a variable without printing the result.
+        if host.preview_reminder and host.preview_reminder not in answer:
+            answer += "\n" + host.preview_reminder
+        if host.released_arms and not self.session.over:
+            # Let the current cell complete its retreat, then take a fresh view
+            # even when the model only requested pictures before opening.
+            arms = sorted(host.released_arms)
+            host.released_arms.clear()
+            self.stop.check()
+            host.look("all", tile=True, note="after release, check the task result")
+            self._review_turn = self.turns
+            self._review_errors = 0
+            self.tools = [t for t in self.tools if t["function"]["name"] == "finish"] + [CONTINUE_TASK]
+            self.rec.event({"kind": "release_check", "turn": self.turns, "step": self.session.step, "arms": arms})
+            task = self.session.instruction
+            return answer + f"\nPossible release by {', '.join(arms)}. Task: {task!r}. " + RELEASE_CHECK
+        if not self.session.step:
             return answer
         # The SFT policy also saw auto-graded simulators. A fresh tool turn does
         # not imply that the last movement failed or needs to be repeated.
@@ -279,6 +350,7 @@ class DualArmSession(Session):
                 check_cam=check_cam,
                 log=rec.event,
                 closing_yaw=closing_yaw,
+                table_z=self.config.geometry.table_z,
             )
             self.resources.callback(scene.close)
         self.perception = scene is not None
@@ -311,6 +383,8 @@ class DualArmSession(Session):
             self.rec.event({"kind": "piper_stop", **result, "max_cycle_s": self.controller.max_cycle_s})
             if not result["confirmed"]:
                 self.errors.append(f"piper stop unconfirmed: {result}")
+        if self.host and (reason := self.host.motion_stats["stop_reason"]):
+            self.errors.append(f"Motion stalled: {reason}")
         return self.verdict
 
     def prompt_variant(self):
@@ -401,6 +475,8 @@ class DualArmSession(Session):
             return {}
 
     def over_text(self):
+        if self.host and self.host.motion_stats["stop_reason"]:
+            return f"piper stopped at step {self.step}. {self.host.motion_stats['stop_reason']}"
         return f"piper ended at step {self.step}. Task success is ungraded."
 
     def report(self, finish):
@@ -414,6 +490,7 @@ class DualArmSession(Session):
             "perception_only": self.perception_only,
             "replay": str(self.replay) if self.replay else None,
             "operator_stop": self.operator_stop,
+            "motion_diagnostics": self.host.motion_stats if self.host else None,
         }
 
     def tools(self):
@@ -427,7 +504,7 @@ class DualArmSession(Session):
         return tools
 
     def nudge_text(self):
-        return "Continue with python, or finish with a summary of what you observed."
+        return "Choose an available tool. If the task is complete, call finish with a summary of what you observed."
 
     def finished_text(self):
         return "Episode ended. Your report was recorded."

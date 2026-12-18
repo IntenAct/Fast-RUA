@@ -32,6 +32,7 @@ def summary(path):
     return dict(
         id=path.name,
         model=d.get("settings", {}).get("model"),
+        motion_diagnostics=d.get("motion_diagnostics"),
         **{
             k: d.get(k)
             for k in ("instruction", "step", "turns", "seconds", "tokens", "end", "finish", "errors", "operator_stop")

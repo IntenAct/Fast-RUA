@@ -26,7 +26,7 @@ from rua_harness.real.piper.layout import LAYOUT
 from rua_harness.real.piper.motion.kinematics import Kinematics
 from rua_harness.real.piper.motion.planner import Planner
 from rua_harness.vision.cameras import Camera, check_cam
-from rua_harness.vision.rgbd import DepthScene, spot
+from rua_harness.vision.rgbd import DepthScene, DepthView, spot
 from rua_harness.vision.sam3_client import Segment
 
 K = np.array([[520.0, 0, 319.5], [0, 520.0, 239.5], [0, 0, 1.0]])
@@ -281,6 +281,73 @@ class RedSegmenter:
 
     def close(self):
         pass
+
+
+def test_point_measurement_skips_table_mask_and_keeps_small_flat_target(monkeypatch):
+    cfg = load_config(mock=True)
+    planner = Planner(cfg)
+    hw = SimulatedHardware(cfg.control, cfg)
+    hw.connect()
+    controller = SimpleNamespace(snapshot=lambda: (hw.read(), LAYOUT.join(hw.positions)))
+    cameras = SimulatedCameras(cfg, planner.kin, controller)
+    scene = DepthScene("", cams=["head"], check_cam=check_cam, client=RedSegmenter(), table_z=cfg.geometry.table_z)
+    try:
+        view = cameras.capture(["head"], 0)["head"]
+        scene.bind(lambda cams: {"head": view})
+        table = np.zeros_like(view.robot, dtype=bool)
+        table[85:155, 45:275] = True
+        paper = np.zeros_like(table)
+        paper[115:125, 150:170] = True
+        segments = [SimpleNamespace(mask=table, score=0.99)]
+        monkeypatch.setattr(scene, "segment", lambda *args, **kwargs: segments)
+        target = ("head", (160, 120))
+        assert not scene.measure(target).found
+        assert not scene.things()
+        segments.append(SimpleNamespace(mask=paper, score=0.90))
+        small = scene.measure(target)
+        assert small.found and small.masks["head"].area == paper.sum()
+        segments.pop()
+        assert not scene.measure(small).found
+        assert scene.things() == [small]
+    finally:
+        scene.close()
+        hw.shutdown()
+
+
+def test_remeasurement_filters_large_occluder_before_merging_wrist_depth(monkeypatch):
+    scene = DepthScene("", cams=["head", "left_wrist"], check_cam=check_cam, client=RedSegmenter(), table_z=-0.01)
+    pose = homogeneous(np.diag([1, -1, -1]), [0.35, 0, 1])
+    k = np.array([[300, 0, 160], [0, 300, 120], [0, 0, 1]])
+    paper = np.zeros((240, 320), bool)
+    paper[112:129, 150:171] = True
+    occluder = np.zeros_like(paper)
+    occluder[80:160, 35:285] = True
+    views = {}
+    for cam in scene.cams:
+        camera = Camera.from_cv(cam, k, pose, 320, 240)
+        views[cam] = DepthView(
+            cam, np.zeros((240, 320, 3), np.uint8), np.ones(paper.shape), camera, np.zeros_like(paper)
+        )
+    scene.bind(lambda cams: {cam: views[cam] for cam in cams})
+    small = SimpleNamespace(mask=paper, score=0.9)
+    large = SimpleNamespace(mask=occluder, score=0.99)
+    segments = {"head": [small], "left_wrist": [small]}
+    monkeypatch.setattr(scene, "segment", lambda view, **kwargs: segments[view.cam])
+    try:
+        first = scene.measure(("head", (160, 120)), cams=["head"])
+        assert first.found and first.top == pytest.approx(0)
+        views["head"].depth[:] = 0.8
+        segments["head"] = [large]
+        segments["left_wrist"] = [large, small]
+        updated = scene.measure(first)
+        assert updated.found and updated.views == ["left_wrist"]
+        assert updated.center == pytest.approx(first.center)
+        assert updated.masks["left_wrist"].area == paper.sum()
+        segments["left_wrist"] = [large]
+        assert not scene.measure(updated).found
+        assert scene.things() == [updated]
+    finally:
+        scene.close()
 
 
 def test_simulated_depthscene_measurement_round_trip():

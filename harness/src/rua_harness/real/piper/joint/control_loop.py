@@ -14,6 +14,10 @@ from ..motion.planner import MotionPlan, arm_slice
 from .stability import SampleWindow
 from .trajectory import CommandSample, JointTrajectory
 
+# Evidence of a possible thin grasp within the normal closed-position tolerance.
+THIN_GAP_M = 0.0005
+THIN_EFFORT_N = 0.2
+
 
 class ControlFault(RuntimeError):
     """Motion is latched off until the operator ends this run."""
@@ -290,6 +294,9 @@ class ControlLoop:
         width, tol = state.position[-1], cfg.gripper_tolerance
         if abs(width - goal) <= tol:
             if goal <= 0.05:
+                gap_m = (width - goal) * self.hw.config.arms[arm].gripper_max_m
+                if gap_m >= THIN_GAP_M and abs(state.effort[-1]) >= THIN_EFFORT_N:
+                    return "possible_thin_object"
                 return "closed_without_confirmed_object"
             return "open" if goal == 1 else "reached"
         if goal >= initial or width <= goal + tol:
