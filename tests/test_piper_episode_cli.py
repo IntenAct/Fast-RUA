@@ -33,6 +33,7 @@ from rua_harness.real.piper.proxy import Robot
 from rua_harness.real.piper.session import DualArmEpisode, DualArmSession
 from rua_harness.robot.proxy import Robot as DualArmRobot
 from rua_harness.runtime.card import system_prompt
+from rua_harness.runtime.llm import GatewayError
 
 ROOT = Path(__file__).resolve().parents[1]
 SIM = CONFIG_DIR / "piper.simulated.yaml"
@@ -366,9 +367,11 @@ def test_local_serving_presets_share_ports_and_model(tmp_path):
 
     vllm = serve("vllm", str(tmp_path))
     assert "--served-model-name piper-fixture" in vllm and "--port 12345" in vllm
-    assert "--max-model-len 16384" in vllm and "--enforce-eager" in vllm
+    assert "--max-model-len 65536" in vllm and "--enforce-eager" in vllm
     assert "--tensor-parallel-size 1" in vllm and "--speculative-config" not in vllm
     assert '"temperature":0.35' in vllm and '"top_p":0.9' in vllm
+    env["MAX_MODEL_LEN"] = "16384"
+    assert "--max-model-len 16384" in serve("vllm", str(tmp_path))
     gateway = serve("gateway")
     assert "--model piper-fixture" in gateway and "--port 12346" in gateway
     assert "--temperature 0.35" in gateway and "--top-p 0.9" in gateway
@@ -500,3 +503,76 @@ def test_launcher_gpu_plan_handles_single_and_multi_gpu(tmp_path, gpu_list, expe
         timeout=3,
     ).strip()
     assert out == f"0 {expected_sam3} {expected_util}"
+
+
+@pytest.fixture
+def context_episode():
+    episode = object.__new__(DualArmEpisode)
+    episode.s = cli.EpisodeSettings(api="openai")
+    episode.gateway = Mock()
+    episode.deadline = time.monotonic() + 60
+    episode.tools = [{"type": "function"}]
+    episode.turns = 20
+    episode.rec = Mock()
+    episode.stop = piper_session.TerminalStop()
+    return episode
+
+
+def diagnostic_messages():
+    messages = [{"role": "system", "content": "policy"}, {"role": "user", "content": "task"}]
+    for i in range(3):
+        messages.append({"role": "assistant", "tool_calls": [{"id": str(i)}]})
+        text = f"Move right (dry run): NOT reachable target {i}\n  note: " + "IK failed. " * 10
+        messages.append({"role": "tool", "tool_call_id": str(i), "content": text + piper_session.FINISH_REMINDER})
+    messages.append({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "frame"}}]})
+    return messages
+
+
+def test_context_retry_preserves_actions_latest_feedback_and_records(context_episode):
+    episode = context_episode
+    messages = diagnostic_messages()
+    error = GatewayError("This model's maximum context length is 16384 tokens", "refused", 400)
+    episode.gateway.ask.side_effect = [error, "reply", error]
+    assert episode._ask_model(messages) == "reply"
+    first, second = episode.gateway.ask.call_args_list
+    assert first.args[0] == diagnostic_messages() == messages
+    compact = second.args[0]
+    assert compact[:2] == messages[:2] and compact[-3:] == messages[-3:]
+    assert compact[2::2] == messages[2::2]
+    assert "IK failed" in compact[3]["content"] and "see #1" in compact[5]["content"]
+    assert "NOT reachable target 1" in compact[5]["content"]
+    assert compact[5]["tool_call_id"] == "1"
+    assert piper_session.FINISH_REMINDER not in compact[3]["content"]
+    assert first.args[1] == second.args[1] == episode.tools
+    assert first.kwargs["deadline"] == second.kwargs["deadline"] == episode.deadline
+    episode.rec.event.assert_called_once_with({"kind": "context_compacted", "turn": 21})
+    assert episode.turns == 20
+    with pytest.raises(GatewayError):
+        episode._ask_model(messages)
+    assert episode.gateway.ask.call_count == 3 and episode.gateway.ask.call_args.args[0] == compact
+
+
+@pytest.mark.parametrize(
+    "problem, status, length",
+    [
+        ("bad model", 400, 8),
+        ("maximum context length", 400, 4),
+        ("maximum context length", 500, 8),
+    ],
+)
+def test_context_does_not_retry_unrelated_or_unchanged_request(context_episode, problem, status, length):
+    episode = context_episode
+    episode.gateway.ask.side_effect = GatewayError(problem, "refused", status)
+    with pytest.raises(GatewayError):
+        episode._ask_model(diagnostic_messages()[:length])
+    episode.gateway.ask.assert_called_once()
+    episode.rec.event.assert_not_called()
+
+
+def test_context_retry_respects_operator_stop(context_episode):
+    episode = context_episode
+    episode.gateway.ask.side_effect = GatewayError("maximum context length", "refused", 400)
+    episode.stop.request("stop")
+    with pytest.raises(piper_session.OperatorStop):
+        episode._ask_model(diagnostic_messages())
+    episode.gateway.ask.assert_called_once()

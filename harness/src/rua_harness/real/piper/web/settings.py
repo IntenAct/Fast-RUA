@@ -26,7 +26,7 @@ def defaults():
         model_path=os.getenv("MODEL_PATH", str(Path.home() / "models/Fast-RUA-4B-SFT")),
         gpus=os.getenv("VLLM_GPUS", "0"),
         gpu_memory=float(os.getenv("GPU_MEM_UTIL", "0.65" if os.getenv("SAM3_GPU", "0") == "0" else "0.85")),
-        model_len=16384,
+        model_len=int(os.getenv("MAX_MODEL_LEN", "65536")),
         sequences=1,
         images=20,
         tokens=2048,

@@ -284,3 +284,14 @@ def test_last_frame_request_after_release(config):
     r.match_info["name"] = "unknown"
     with pytest.raises(web.HTTPNotFound):
         asyncio.run(c.camera(r))
+
+
+def test_local_context_budget(config, monkeypatch):
+    monkeypatch.delenv("MAX_MODEL_LEN", raising=False)
+    default = settings.defaults()
+    assert services.command("vllm", default)[1]["MAX_MODEL_LEN"] == "65536"
+    assert settings.episode_options(default)["max_tokens"] == 2048
+    monkeypatch.setenv("MAX_MODEL_LEN", "32768")
+    assert settings.load()["model_len"] == 32768
+    settings.save(config | {"model_len": 16384})
+    assert settings.load()["model_len"] == 16384

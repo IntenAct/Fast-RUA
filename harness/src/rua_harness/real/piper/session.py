@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 from ...kernel.host import CallFailed
+from ...runtime.llm import GatewayError
 from ...runtime.session import Session
 from ...vision.cameras import check_cam
 from ...vision.rgbd import DepthScene
@@ -59,9 +60,66 @@ def enable(hw, planner, stop):
         return ControlLoop(hw, stop_requested=lambda: stop.requested)
 
 
+FINISH_REMINDER = (
+    "\nThe episode is ungraded. If the requested result is now visible, call the separate native finish tool "
+    "with status and summary only. Keep the final pose. Do not repeat completed motions."
+)
+
+
+def compact_diagnostics(messages):
+    """Shorten repeated planner notes in the wire copy only. Keep the latest tool result verbatim."""
+    tools = [i for i, m in enumerate(messages) if m["role"] == "tool"]
+    if len(tools) < 2:
+        return messages
+    latest_has_reminder = messages[tools[-1]]["content"].endswith(FINISH_REMINDER)
+    notes = {}
+    compact = messages.copy()
+    saved = 0
+    for i in tools[:-1]:
+        text = messages[i]["content"]
+        lines = (text.removesuffix(FINISH_REMINDER) if latest_has_reminder else text).split("\n")
+        for j, line in enumerate(lines):
+            if not line.startswith("  note: ") or len(line) < 80:
+                continue
+            if line in notes:
+                lines[j] = f"  note: see #{notes[line]}"
+            else:
+                notes[line] = len(notes) + 1
+                lines[j] = f"  note #{notes[line]}: {line[8:]}"
+        short = "\n".join(lines)
+        if short != text:
+            compact[i] = messages[i] | {"content": short}
+            saved += len(text) - len(short)
+    return compact if saved > 0 else messages
+
+
 class DualArmEpisode(OperatorEpisode):
     finishing = False
     _report_attempts = 0
+    _compact_history = False
+
+    def _ask_model(self, messages):
+        if self._compact_history:
+            return super()._ask_model(compact_diagnostics(messages))
+        try:
+            return super()._ask_model(messages)
+        except GatewayError as exc:
+            if (
+                self.s.script
+                or self.s.api != "openai"
+                or exc.kind != "refused"
+                or exc.status != 400
+                or "maximum context length" not in str(exc).lower()
+            ):
+                raise
+            compact = compact_diagnostics(messages)
+            if compact is messages:
+                raise
+        # Only retry the rejected model request. Never replay a tool call or start a new task.
+        self.stop.check()
+        self._compact_history = True
+        self.rec.event({"kind": "context_compacted", "turn": self.turns + 1})
+        return super()._ask_model(compact)
 
     def _progress_event(self, row):
         if row.get("kind") == "operator_stop" and self.session.enable_uncertain:
@@ -109,11 +167,7 @@ class DualArmEpisode(OperatorEpisode):
             return answer
         # The SFT policy also saw auto-graded simulators. A fresh tool turn does
         # not imply that the last movement failed or needs to be repeated.
-        return (
-            answer + "\nThe episode is ungraded. If the requested result is now visible, "
-            "call the separate native finish tool with status and summary only. "
-            "Keep the final pose. Do not repeat completed motions."
-        )
+        return answer + FINISH_REMINDER
 
     def _setup(self):
         super()._setup()

@@ -226,6 +226,9 @@ class Episode:
         self.rec.event({"kind": "start", "settings": self._settings_record(), "card": self.used,
                         "perception": session.perception})
 
+    def _ask_model(self, messages):
+        return self.gateway.ask(messages, self.tools, deadline=self.deadline, stop=lambda: self.session.over)
+
     def _loop(self) -> None:
         s = self.s
         nudges = s.nudges
@@ -245,8 +248,7 @@ class Episode:
                 self.rec.event({"kind": "pictures_dropped", "numbers": dropped, "total": self.conv.dropped,
                                 "thinking_cleared": self.conv.thinking_cleared})
             try:
-                reply = self.gateway.ask(self.conv.wire(), self.tools, deadline=self.deadline,
-                                         stop=lambda: self.session.over)
+                reply = self._ask_model(self.conv.wire())
             except GatewayError as exc:
                 self.end = {"time": "time_limit", "stopped": "episode_over"}.get(exc.kind, "gateway_error")
                 if exc.kind in ("refused", "failing"):
