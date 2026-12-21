@@ -2,21 +2,20 @@
 
 from __future__ import annotations
 
+import math
 import threading
 import time
 from dataclasses import dataclass, field
 
 import numpy as np
 
+from ....motion.driver import SETTLE_ACTIONS, SETTLE_STILL
 from ..hardware.arm_state import WriteBlocked, bounded_hold
 from ..layout import LAYOUT
+from ..motion.feedback import MotionWatch
 from ..motion.planner import MotionPlan, arm_slice
 from .stability import SampleWindow
 from .trajectory import CommandSample, JointTrajectory
-
-# Evidence of a possible thin grasp within the normal closed-position tolerance.
-THIN_GAP_M = 0.0005
-THIN_EFFORT_N = 0.2
 
 
 class ControlFault(RuntimeError):
@@ -31,6 +30,7 @@ class Cancelled(InterruptedError):
 class _Execution:
     plan: MotionPlan
     cancel: threading.Event = field(default_factory=threading.Event)
+    watch: MotionWatch | None = None
     done: threading.Event = field(default_factory=threading.Event)
     result: dict = field(default_factory=dict)
 
@@ -73,8 +73,8 @@ class ControlLoop:
             self._raise_fault()
             return dict(self._states), self._target
 
-    def execute(self, plan, cancel_event=None):
-        op = _Execution(plan, cancel_event or threading.Event())
+    def execute(self, plan, cancel_event=None, *, watch=None):
+        op = _Execution(plan, cancel_event or threading.Event(), watch)
         with self._lock:
             self._raise_fault()
             if self._closing.is_set() or not self._thread.is_alive() or self._active is not None:
@@ -205,18 +205,56 @@ class ControlLoop:
                 if self._active:
                     self._active.done.set()
 
-    def _settled(self, states, sent):
-        # A packet can be fresh yet still predate the last (small) command.
-        return all(
+    def _quiet(self, state, sent):
+        return (
             state.sampled_monotonic_s >= sent
             and (state.motor_stamp is None or state.motor_stamp >= sent)
-            and max(abs(np.subtract(state.position[:6], self._target[arm_slice(arm)])))
-            <= self.control.position_tolerance
             and max(abs(v) for v in state.velocity[:6]) <= self.control.velocity_tolerance
+        )
+
+    def _settled(self, states, sent, *, except_arm=None):
+        return all(
+            self._quiet(state, sent)
+            and (
+                arm == except_arm
+                or max(abs(np.subtract(state.position[:6], self._target[arm_slice(arm)])))
+                <= self.control.position_tolerance
+            )
             for arm, state in states.items()
         )
 
-    def _brake(self, op, states):
+    def _hold_blocked(self, op, states):
+        # Keep the interrupted command as evidence for Move.lag_mm. Rebase
+        # only the moving arm, preserving both gripper commands.
+        arm = op.watch.arm
+        measured = bounded_hold({a: s.position for a, s in states.items()}, self.limits)
+        target = list(self._target)
+        target[arm_slice(arm)] = measured[arm][:6]
+        op.result.setdefault("command", self._target)
+        op.watch.check_hold(target, op.plan.goal)
+        self._send(target, states)
+        self._trajectory.hold(self._target)
+        op.result["rebased"] = True
+
+    def _stationary(self, op, states, end, window):
+        arm = op.watch.arm
+        if not self._settled(states, end, except_arm=arm):
+            window.clear()
+            return False
+        state = states[arm]
+        stamp = state.sampled_monotonic_s
+        if state.motor_stamp is not None:
+            stamp = min(stamp, state.motor_stamp)
+        if not window.add(stamp, None, state.position[:6]):
+            return False
+        if op.watch.contact and stamp - end < SETTLE_ACTIONS * op.plan.step_s:
+            return False
+        return (
+            window.is_complete(window.samples, window.history_s, self.control.rate_hz)
+            and np.max(np.ptp([s.value for s in window.samples], axis=0)) < SETTLE_STILL
+        )
+
+    def _brake(self, op, states, *, interrupt=False):
         self.status = "STOPPING"
         try:
             self._trajectory.stop(from_standstill=False, braking_caps=self.limits.braking_caps())
@@ -231,13 +269,14 @@ class ControlLoop:
             states = self._tick(op)
             if sample.is_finished:
                 break
+        if interrupt:
+            return sent
         timeout = time.monotonic() + self.control.settle_timeout_s
         while not self._settled(states, sent):
             if time.monotonic() > timeout:
                 raise ControlFault("Stop could not be confirmed")
             states = self._tick(op)
         self._trajectory.hold(self._target)
-        op.result["cancelled"] = True
 
     def _execute(self, op):
         plan = op.plan
@@ -245,13 +284,31 @@ class ControlLoop:
         start = time.monotonic()
         initial = self._states[arm].position[-1] if arm else None
         window = SampleWindow(self.control, self.control.gripper_contact_confirm_s)
+        still = SampleWindow(self.control, 2 * plan.step_s)
         ticks = 0
         end = None
         while True:
             states = self._tick(op)
             if op.cancel.is_set() or self.stop_requested():
                 self._brake(op, states)
+                op.result["cancelled"] = True
                 return
+            if ticks and end is None and op.watch and plan.paths:
+                halt = op.watch(self._target, states, ticks * self.period)
+                if halt:
+                    steps = math.ceil(ticks * self.period / plan.step_s - 1e-9)
+                    op.result.update(halt=halt, steps=steps, skipped=plan.estimated_steps - steps)
+                    if halt == "Blocked":
+                        op.result["command"] = self._target
+                    # Never continue a stalled trajectory into a stationary obstacle.
+                    # For a moving arm use the normal jerk-limited stop first.
+                    if halt == "Blocked" and self._quiet(states[op.watch.arm], self._last - self.period):
+                        self.status = "STOPPING"
+                        self._hold_blocked(op, states)
+                        end = time.monotonic()
+                    else:
+                        end = self._brake(op, states, interrupt=True)
+                    continue
             now = time.monotonic()
             if end is None:
                 ticks += 1
@@ -265,17 +322,40 @@ class ControlLoop:
             if now - end > self.control.settle_timeout_s:
                 self._measured_hold(states)
                 raise ControlFault("Arm or gripper did not settle at the requested endpoint")
-            if not self._settled(states, end) or (arm and states[arm].gripper_stamp < end):
+            settled = self._settled(states, end)
+            if op.watch and plan.paths and (not settled or op.watch.behind(self._target, states)):
+                if not op.result.get("rebased") and self._stationary(op, states, end, still):
+                    self._hold_blocked(op, states)
+                    end = time.monotonic()
+                continue
+            if not settled or (arm and states[arm].gripper_stamp < end):
                 continue
             if arm:
                 state = states[arm]
-                goal = plan.goal[arm_slice(arm).stop]
-                outcome = self._grip_outcome(arm, initial, goal, state, window)
+                goal = self._target[arm_slice(arm).stop]
+                outcome = self._grip_outcome(
+                    arm,
+                    initial,
+                    goal,
+                    state,
+                    window,
+                    allow_short=op.watch is not None and not op.result.get("opening_blocked"),
+                )
                 if outcome is None:
+                    continue
+                if outcome == "opening_blocked":
+                    # Stop commanding a jammed release. Confirm the new hold
+                    # against a fresh packet before reporting the short opening.
+                    target = list(self._target)
+                    target[arm_slice(arm).stop] = float(np.clip(state.position[-1], 0, 1))
+                    self._send(target, states)
+                    self._trajectory.hold(self._target)
+                    op.result["opening_blocked"] = True
+                    end = time.monotonic()
                     continue
                 width = state.position[-1]
                 op.result.update(
-                    outcome=outcome,
+                    outcome="opening_blocked" if op.result.get("opening_blocked") else outcome,
                     final_opening=width,
                     force_n=state.effort[-1],
                     width_m=width * self.hw.config.arms[arm].gripper_max_m,
@@ -289,23 +369,25 @@ class ControlLoop:
             op.result.update(duration_s=now - start, ticks=ticks, kind=plan.kind)
             return
 
-    def _grip_outcome(self, arm, initial, goal, state, window):
+    def _grip_outcome(self, arm, initial, goal, state, window, *, allow_short=False):
         cfg = self.control
         width, tol = state.position[-1], cfg.gripper_tolerance
         if abs(width - goal) <= tol:
             if goal <= 0.05:
-                gap_m = (width - goal) * self.hw.config.arms[arm].gripper_max_m
-                if gap_m >= THIN_GAP_M and abs(state.effort[-1]) >= THIN_EFFORT_N:
-                    return "possible_thin_object"
                 return "closed_without_confirmed_object"
             return "open" if goal == 1 else "reached"
-        if goal >= initial or width <= goal + tol:
+        opening = goal > initial and width < goal - tol
+        if not (allow_short and opening) and (goal >= initial or width <= goal + tol):
             return None
         if not window.add(state.gripper_stamp, None, (width, abs(state.velocity[-1]), abs(state.effort[-1]))):
             return None
         if not window.is_complete(window.samples, cfg.gripper_contact_confirm_s, cfg.rate_hz):
             return None
         widths, speeds, forces = np.asarray([s.value for s in window.samples]).T
+        if opening:
+            if np.ptp(widths) <= tol and max(speeds) <= cfg.velocity_tolerance:
+                return "opening_blocked"
+            return None
         threshold = cfg.gripper_contact_effort_ratio * self.hw.config.arms[arm].gripper_force_n
         previous = self._blocked_gripper_openings.get(arm)
         if (

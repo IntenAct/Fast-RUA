@@ -6,7 +6,7 @@ Orientation (`pitch`, `yaw`, `roll` in degrees):
 - `pitch` 0 points horizontally forward at `yaw` 0; positive `yaw` turns left (+Y); `pitch` 90 points straight down (-Z).
 - At `pitch` 90, `yaw` 0 closes the fingers along world Y (left–right) and `yaw` 90 closes them along world X (forward–back).
 - `roll` turns the fingers about the pointing axis. Near vertical, displayed `yaw` absorbs `roll`.
-- An empty, open gripper approaching near vertical (`pitch >= 85`, `roll` omitted) may take the symmetric 180-degree finger orientation. `Move.angles` reports the executed `yaw`, and later motions keep it.
+- An empty, open gripper approaching near vertical (`pitch >= 85`, `roll` omitted) may take the symmetric 180-degree finger orientation. `Move.angles` reports the executed `yaw`, and `Move.target_angles` records the requested angles. After closing, repeating the original yaw near vertical keeps the fingers’ heading. Set `roll=0` explicitly to turn.
 
 Typical piper kinematic reach (forward `x` range in metres at `6 / 16 / 26 cm` above the table, `yaw 0`; left and right arms are symmetric about `y = 0`):
 

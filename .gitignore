@@ -9,6 +9,7 @@ __pycache__/
 .venvs/
 work/
 runs/
+/Fast-RUA-ep[0-9]*.zip
 artifacts/
 results/
 logs/

@@ -17,7 +17,7 @@ import {
   Images,
 } from 'lucide-react';
 import {api, names, titles, duration} from './protocol';
-import type {Name, State, Settings, Run, Service} from './protocol';
+import type {Config, Name, State, Settings, Run, Service} from './protocol';
 import Viewer from './Viewer';
 
 export function status(s: Service) {
@@ -78,6 +78,61 @@ function Logs({name}: {name: Name}) {
           : '暂无本机托管日志'}
       </pre>
     </section>
+  );
+}
+
+export function ModelSelect({
+  config: c,
+  models,
+  disabled,
+  editing = false,
+  onChange,
+}: {
+  config: Config;
+  models: string[];
+  disabled: boolean;
+  editing?: boolean;
+  onChange: (config: Config) => void;
+}) {
+  const shared = c.sam3 && !c.remote_sam3 && c.sam3_gpu === 0;
+  const presets = [
+    {size: '4B', gpus: '0', gpu_memory: shared ? 0.65 : 0.85},
+    {size: '9B', gpus: '0,1', gpu_memory: 0.74},
+  ].map(({size, gpus, gpu_memory}) => ({
+    size,
+    model: `fast-rua-${size.toLowerCase()}-sft`,
+    model_path: models.find((path) => path.endsWith(`/Fast-RUA-${size}-SFT`)),
+    gpus,
+    gpu_memory,
+  }));
+  const current = presets.find((p) => p.model === c.model && p.model_path === c.model_path && !c.upstream);
+  function choose(value: string) {
+    const preset = presets.find((p) => p.size === value);
+    if (!preset || preset === current) {
+      onChange({...c, mode: value === 'remote' ? 'remote' : 'local'});
+    } else if (preset.model_path) {
+      const {model, model_path, gpus, gpu_memory} = preset;
+      onChange({...c, mode: 'local', model, model_path, gpus, gpu_memory, upstream: ''});
+    }
+  }
+  return (
+    <select
+      aria-label="模型选择"
+      disabled={disabled}
+      value={c.mode === 'remote' ? 'remote' : (current?.size ?? 'custom')}
+      onChange={(e) => choose(e.target.value)}
+    >
+      {presets.map(({size, model_path}) => (
+        <option key={size} value={size} disabled={!model_path}>
+          本地 · Fast-RUA {size}
+          {!model_path && '（未找到）'}
+        </option>
+      ))}
+      {!current && <option value="custom">本地 · {c.model}</option>}
+      <option value="remote" disabled={!editing && !c.remote}>
+        远端 · {c.remote_model}
+      </option>
+    </select>
   );
 }
 
@@ -216,7 +271,7 @@ const groups: [string, Record<string, string>][] = [
   [
     '模型与 GPU',
     {
-      mode: '推理模式',
+      mode: '模型选择',
       model: '本地模型名称',
       model_path: '模型目录',
       gpus: 'vLLM GPU 编号',
@@ -313,10 +368,13 @@ export function SettingsPage({state, settings, send}: Common) {
                 >
                   {label}
                   {k === 'mode' ? (
-                    <select value={c.mode} onChange={(e) => change(k, e.target.value)}>
-                      <option value="local">本地推理</option>
-                      <option value="remote">远端推理</option>
-                    </select>
+                    <ModelSelect
+                      config={c}
+                      models={settings.models}
+                      disabled={!!state.robot.pending || state.working}
+                      editing
+                      onChange={set}
+                    />
                   ) : k === 'sam3' ? (
                     <input type="checkbox" checked={c.sam3} onChange={(e) => change(k, e.target.checked)} />
                   ) : (

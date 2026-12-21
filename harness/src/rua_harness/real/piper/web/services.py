@@ -49,14 +49,19 @@ def command(name, c):
             "--checkpoint",
             str(Path(c["sam3_path"]).expanduser()),
         ], dict(CUDA_VISIBLE_DEVICES=str(c["sam3_gpu"]))
+    # JSON from a browser may spell 1.0 as 1. Keep command comparisons stable after a round trip.
     env = dict(
-        PYTHON_BIN=python, MODEL=c["model"], VLLM_PORT=c["vllm_port"], TEMPERATURE=c["temperature"], TOP_P=c["top_p"]
+        PYTHON_BIN=python,
+        MODEL=c["model"],
+        VLLM_PORT=c["vllm_port"],
+        TEMPERATURE=float(c["temperature"]),
+        TOP_P=float(c["top_p"]),
     )
     if name == "vllm":
         env.update(
             MODEL_PATH=str(Path(c["model_path"]).expanduser()),
             VLLM_GPUS=c["gpus"],
-            GPU_MEM_UTIL=c["gpu_memory"],
+            GPU_MEM_UTIL=float(c["gpu_memory"]),
             MAX_MODEL_LEN=c["model_len"],
             MAX_NUM_SEQS=c["sequences"],
             MAX_IMAGES=c["images"],

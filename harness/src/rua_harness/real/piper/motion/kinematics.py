@@ -85,7 +85,16 @@ class Kinematics:
         pose[:3, 3] += self._base(arm)
         return pose
 
-    def solve_ik(self, arm, q_seed, target_rua_pose, *, allow_finger_flip=False, max_wrist_change_rad=1.9):
+    def solve_ik(
+        self, arm, q_seed, target_rua_pose, *, allow_finger_flip=False, max_wrist_change_rad=MAX_WRIST_CHANGE_RAD
+    ):
+        return self.ik_candidates(
+            arm, q_seed, target_rua_pose, allow_finger_flip=allow_finger_flip, max_wrist_change_rad=max_wrist_change_rad
+        )[0]
+
+    def ik_candidates(
+        self, arm, q_seed, target_rua_pose, *, allow_finger_flip=False, max_wrist_change_rad=MAX_WRIST_CHANGE_RAD
+    ):
         q = np.asarray(q_seed, float)[:6]
         target = self.frames.station_from_world @ target_rua_pose
         results = []
@@ -110,7 +119,7 @@ class Kinematics:
                     reason,
                 )
             )
-        return min(results, key=lambda r: (not r.ok, np.linalg.norm(r.q - q)))
+        return sorted(results, key=lambda r: (not r.ok, np.linalg.norm(r.q - q)))
 
     def jacobian(self, x, rotation):
         # Geometric Jacobian at the fingertip, with the SO(3) log derivative for the orientation residual.

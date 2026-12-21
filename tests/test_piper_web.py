@@ -1,6 +1,7 @@
 """Exercise the station offline, including real planning and the normal Python kernel."""
 
 import asyncio
+import json
 import queue
 import threading
 import time
@@ -318,7 +319,17 @@ def test_local_context_budget(config, monkeypatch):
     monkeypatch.delenv("MAX_MODEL_LEN", raising=False)
     default = settings.defaults()
     assert services.command("vllm", default)[1]["MAX_MODEL_LEN"] == "65536"
-    assert settings.episode_options(default)["max_tokens"] == 2048
+    options = settings.episode_options(default)
+    preset = json.loads((settings.CONFIG_DIR / "piper.settings.example.json").read_text())
+    assert not preset["stream"]
+    for name, value in {"max_tokens": 8192, "images_max": 20, "images_low": 14}.items():
+        assert options[name] == preset[name] == value
+    assert (default["temperature"], default["top_p"]) == (0.35, 0.9)
+    for name in ("vllm", "gateway"):
+        assert services.command(name, default | {"temperature": 1.0}) == services.command(
+            name, default | {"temperature": 1}
+        )
+    assert settings.episode_options(default | {"images": 8})["images_low"] == 8
     monkeypatch.setenv("MAX_MODEL_LEN", "32768")
     assert settings.load()["model_len"] == 32768
     settings.save(config | {"model_len": 16384})

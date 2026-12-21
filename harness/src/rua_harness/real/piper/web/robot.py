@@ -102,12 +102,12 @@ class StationLoop(ControlLoop):
         self.station = station
         super().__init__(station.hw, stop_requested=station.cancelled)
 
-    def execute(self, plan, cancel_event=None):
+    def execute(self, plan, cancel_event=None, *, watch=None):
         if self.station.action not in ("home", "startup"):
             self.station.plan = describe(self.station.planner.kin, [plan])
         if self.station.cancelled():
             raise OperatorStop("操作已取消")
-        return super().execute(plan, cancel_event)
+        return super().execute(plan, cancel_event, watch=watch)
 
 
 class SharedCameras(CalibratedCameras):

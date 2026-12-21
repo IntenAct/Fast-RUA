@@ -283,14 +283,14 @@ class RedSegmenter:
         pass
 
 
-def test_point_measurement_skips_table_mask_and_keeps_small_flat_target(monkeypatch):
+def test_point_measurement_keeps_large_thin_targets_and_uses_highest_score(monkeypatch):
     cfg = load_config(mock=True)
     planner = Planner(cfg)
     hw = SimulatedHardware(cfg.control, cfg)
     hw.connect()
     controller = SimpleNamespace(snapshot=lambda: (hw.read(), LAYOUT.join(hw.positions)))
     cameras = SimulatedCameras(cfg, planner.kin, controller)
-    scene = DepthScene("", cams=["head"], check_cam=check_cam, client=RedSegmenter(), table_z=cfg.geometry.table_z)
+    scene = DepthScene("", cams=["head"], check_cam=check_cam, client=RedSegmenter())
     try:
         view = cameras.capture(["head"], 0)["head"]
         scene.bind(lambda cams: {"head": view})
@@ -301,21 +301,22 @@ def test_point_measurement_skips_table_mask_and_keeps_small_flat_target(monkeypa
         segments = [SimpleNamespace(mask=table, score=0.99)]
         monkeypatch.setattr(scene, "segment", lambda *args, **kwargs: segments)
         target = ("head", (160, 120))
-        assert not scene.measure(target).found
-        assert not scene.things()
         segments.append(SimpleNamespace(mask=paper, score=0.90))
+        wide = scene.measure(target)
+        assert wide.found and wide.masks["head"].area == table.sum()
+        segments.pop(0)
         small = scene.measure(target)
         assert small.found and small.masks["head"].area == paper.sum()
-        segments.pop()
-        assert not scene.measure(small).found
-        assert scene.things() == [small]
+        # The point is checked against the raw segmentation, before small parts are removed.
+        paper[90, 160] = True
+        assert scene.measure(("head", (160, 90))).found
     finally:
         scene.close()
         hw.shutdown()
 
 
-def test_remeasurement_filters_large_occluder_before_merging_wrist_depth(monkeypatch):
-    scene = DepthScene("", cams=["head", "left_wrist"], check_cam=check_cam, client=RedSegmenter(), table_z=-0.01)
+def test_remeasurement_uses_matching_center_and_reuses_object_id(monkeypatch):
+    scene = DepthScene("", cams=["head", "left_wrist"], check_cam=check_cam, client=RedSegmenter())
     pose = homogeneous(np.diag([1, -1, -1]), [0.35, 0, 1])
     k = np.array([[300, 0, 160], [0, 300, 120], [0, 0, 1]])
     paper = np.zeros((240, 320), bool)
@@ -336,15 +337,12 @@ def test_remeasurement_filters_large_occluder_before_merging_wrist_depth(monkeyp
     try:
         first = scene.measure(("head", (160, 120)), cams=["head"])
         assert first.found and first.top == pytest.approx(0)
-        views["head"].depth[:] = 0.8
-        segments["head"] = [large]
+        views["head"].depth[:] = 0.5
+        segments["head"] = [small]
         segments["left_wrist"] = [large, small]
         updated = scene.measure(first)
         assert updated.found and updated.views == ["left_wrist"]
-        assert updated.center == pytest.approx(first.center)
-        assert updated.masks["left_wrist"].area == paper.sum()
-        segments["left_wrist"] = [large]
-        assert not scene.measure(updated).found
+        assert updated.id == first.id and updated.masks["left_wrist"].area == occluder.sum()
         assert scene.things() == [updated]
     finally:
         scene.close()
@@ -365,11 +363,9 @@ def test_simulated_depthscene_measurement_round_trip():
         assert len(masks) == 1
         thing = host.measure(masks[0], cams=["head"])
         assert thing.found and host.things()
-        assert "Thing#" in host._contact_note(np.array(thing.center))
-        assert not host.goto("left", by=(0, 0, 0.02), contact=True, dry_run=True).ok
-        host.step += 1
-        with pytest.raises(ValueError, match="Measure"):
-            host._contact_note(np.array(thing.center))
+        for _ in range(2):
+            assert host.goto("left", by=(0, 0, 0.02), contact=True, dry_run=True).ok
+            host.step += 1
         np.testing.assert_allclose(thing.center[:2], [0.36, 0.16], atol=0.005)
         assert thing.top == pytest.approx(0.04, abs=0.002)
         views = host.views(["head"])

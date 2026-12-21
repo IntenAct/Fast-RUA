@@ -41,6 +41,27 @@ test('automatic startup, services, saved settings and real three.js scene from r
   await expect(page.getByText('Gateway · 运行中')).toBeVisible({timeout: 12000});
   await expect(button('停止推理服务')).toBeEnabled();
   await expect(button('启动推理服务')).toHaveCount(0);
+  const model = page.getByLabel('模型选择', {exact: true});
+  const config = async () => (await (await page.request.get('/api/config')).json()).config;
+  await expect(model).toHaveValue('4B');
+  await model.selectOption('9B');
+  await expect(button('重启推理服务并应用配置')).toBeVisible();
+  await expect.poll(config).toMatchObject({
+    model: 'fast-rua-9b-sft',
+    model_path: expect.stringMatching(/\/models\/Fast-RUA-9B-SFT$/),
+    gpus: '0,1',
+    gpu_memory: 0.74,
+    gateway_port: 28844,
+    sam3: false,
+  });
+  await model.selectOption('4B');
+  await expect(button('重启推理服务并应用配置')).toHaveCount(0);
+  await expect.poll(config).toMatchObject({
+    model: 'fast-rua-4b-sft',
+    model_path: expect.stringMatching(/\/models\/Fast-RUA-4B-SFT$/),
+    gpus: '0',
+    gpu_memory: 0.85,
+  });
   await button('服务管理').click();
   await expect(button('停止推理服务')).toBeEnabled();
   await expect(button('启动推理服务')).toHaveCount(0);
@@ -50,6 +71,7 @@ test('automatic startup, services, saved settings and real three.js scene from r
   await expect(page.locator('.dialog')).toHaveCount(0);
   const inference = async () => (await page.request.get('/test/inference')).json();
   await expect.poll(inference, {timeout: 10000}).toMatchObject({requests: 1});
+  await expect(model).toBeDisabled();
   await expect(button('停止推理服务')).toBeDisabled();
   await button('停止模型推理').click();
   await expect.poll(inference).toMatchObject({disconnected: true});
@@ -111,9 +133,15 @@ test('automatic startup, services, saved settings and real three.js scene from r
   await expect(button('停止推理服务')).toHaveCount(0);
   await button('系统设置').click();
   await page.getByLabel('最大步数').fill('123');
+  await model.selectOption('9B');
+  await expect(page.getByLabel('本地模型名称')).toHaveValue('fast-rua-9b-sft');
+  await expect(page.getByLabel('vLLM GPU 编号')).toHaveValue('0,1');
+  expect((await config()).model).toBe('fast-rua-4b-sft');
   await button('保存配置').click();
   await expect(page.getByText('配置已保存')).toBeVisible();
+  await expect.poll(config).toMatchObject({model: 'fast-rua-9b-sft', steps: 123});
   await page.reload();
+  await expect(model).toHaveValue('9B');
   await button('系统设置').click();
   await expect(page.getByLabel('最大步数')).toHaveValue('123');
   await button('历史记录').click();

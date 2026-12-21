@@ -4,17 +4,36 @@ from __future__ import annotations
 
 import math
 from contextlib import nullcontext
-from dataclasses import replace
 
 import numpy as np
 
-from ...benches.armhost import axis_of, number, opening_of, speed_of
+from ...benches.armhost import axis_of, number, speed_of
 from ...benches.pose import angles_of, rotation_of, shown_angles, shown_near
 from ...errors import Refused
-from ...geometry import angle_between, homogeneous
+from ...geometry import angle_between, homogeneous, wrap_deg
 from ...kernel.host import CallFailed, Stop
+from ...motion.driver import (
+    ALIAS_DEG,
+    BLOCK_LAG_M,
+    DESCENT_M,
+    DROP_READING,
+    FLIP_PITCH,
+    FREE_GAP_M,
+    NEAR_TABLE_M,
+    OPEN_RAISE_LAG_M,
+    RAISE_LAG_M,
+    REACH_DEG,
+    REACH_M,
+    RELEASE_SHORT,
+    SAME_DEG,
+    SUSPECT_LAG_MM,
+    MotionError,
+    held_way,
+    parse_opening,
+    short_open_note,
+)
 from ...robot import results as R
-from ...robot.host import point_of
+from ...robot.host import RobotHost, point_of
 from ...vision import overlay
 from ...vision.cameras import check_cam
 from ...vision.rgbd import closing_yaw_robocasa, spot
@@ -23,6 +42,7 @@ from .config import CAMERAS
 from .frames import finger_flip
 from .joint.control_loop import Cancelled, ControlFault
 from .layout import LAYOUT, selected_arms
+from .motion.feedback import MotionWatch, path_note
 from .motion.planner import IKFailure, MotionPlan, arc_pose, arm_slice
 
 closing_yaw = closing_yaw_robocasa
@@ -45,6 +65,10 @@ PUBLIC = (
     "camera",
     "things",
 )
+
+
+def _rounded(point, digits=4):
+    return tuple(round(float(v), digits) for v in point)
 
 
 class DualArmHost:
@@ -72,22 +96,20 @@ class DualArmHost:
         self.step, self.step_limit, self.ended = 0, step_limit, False
         self._pinned_views = None
         self.holding = {a: None for a in ARMS}
-        self._last_grip = {}
-        self.released_arms = set()
+        self.tips = dict.fromkeys(ARMS)
+        self.short = dict.fromkeys(ARMS)
+        self.alias = dict.fromkeys(ARMS)
+        self.caught = dict.fromkeys(ARMS)
+        self.closes = []
         self.motion_stats = {
             "refused": 0,
             "unreachable_previews": 0,
             "unconfirmed_grasps": 0,
-            "stop_reason": None,
         }
-        self._refusals = []
-        self._failed_previews = {}
-        self._last_preview = None
-        self.preview_reminder = ""
         self.read_state()
         self.start = self.target
         self.start_pose = {a: self.pose(a) for a in ARMS}
-        self.asked = {a: angles_of(self.start_pose[a][:3, :3]) for a in ARMS}
+        self.asked = {a: shown_angles(self.start_pose[a][:3, :3]) for a in ARMS}
         self.aim = {a: self.start_pose[a][:3, :3].copy() for a in ARMS}
         self.observations = self.refresh(self.config.cameras)
         if self.scene is not None:
@@ -107,25 +129,17 @@ class DualArmHost:
         if name not in PUBLIC:
             raise CallFailed("RobotError", f"robot has no '{name}'")
         try:
-            return getattr(self, name)(*args, **kwargs)
+            result = getattr(self, name)(*args, **kwargs)
+            if isinstance(result, (R.Move, R.Grip)) and result.halt:
+                rest = "the rest of the cell was skipped so you can look"
+                if isinstance(result, R.Move) and result.skipped:
+                    rest = "the rest of the motion and the cell were skipped - look where it stopped"
+                raise CallFailed(result.halt, f"{result}\n{rest}")
+            return result
         except CallFailed as exc:
-            if exc.kind != "NotExecuted":
-                raise
-            self.motion_stats["refused"] += 1
-            # The Move headline includes the arm and requested pose. Count alternating
-            # poses too, but never charge previews or observations as attempts.
-            request = exc.text.splitlines()[0]
-            self._refusals.append(request)
-            repeats = self._refusals.count(request)
-            if repeats >= 3 or len(self._refusals) >= 6:
-                reason = f"{len(self._refusals)} refused motions without progress ({repeats} for {request})"
-                self.motion_stats["stop_reason"] = reason
-                self.log({"kind": "motion_stalled", "step": self.step, "reason": reason, "last_error": exc.text})
-                self.ended = True
-                raise Stop(reason) from None
-            raise CallFailed(
-                "NotExecuted", exc.text + "\nChange the pose or path and preview it before retrying."
-            ) from None
+            if exc.kind == "NotExecuted":
+                self.motion_stats["refused"] += 1
+            raise
         except Cancelled as exc:
             raise OperatorStop(str(exc)) from None
         except ControlFault as exc:
@@ -133,7 +147,7 @@ class DualArmHost:
             raise Stop(str(exc)) from None
         except R.NotFound as exc:
             raise CallFailed("NotFound", str(exc)) from None
-        except (Refused, ValueError) as exc:
+        except (MotionError, Refused, ValueError) as exc:
             raise CallFailed("ValueError", str(exc)) from None
         except TypeError as exc:
             if "argument" in str(exc):
@@ -151,7 +165,13 @@ class DualArmHost:
         for arm, state in self.states.items():
             width = float(np.clip(state.position[6], 0, 1))
             goal = self.target[arm_slice(arm).stop]
-            if self.holding[arm] and width <= goal + self.config.control.gripper_tolerance:
+            if goal > 0.05:
+                self.holding[arm] = False
+            elif width >= 0.95:
+                self.holding[arm] = None
+            elif self.holding[arm] is None:
+                self.holding[arm] = width > goal + self.config.control.gripper_tolerance
+            elif self.holding[arm] and width <= goal + self.config.control.gripper_tolerance:
                 self.holding[arm] = False
                 if self.scene is not None:
                     self.scene.released(self.pose(arm), hand=arm)
@@ -195,138 +215,60 @@ class DualArmHost:
         return self._perceive("find", check_cam(cam), text, at=at, points=points, labels=labels, box=box)
 
     def measure(self, target, *, cams="auto"):
-        thing = self._perceive("measure", target, cams=cams)
-        if thing.step == self.step and self._low_object(thing):
-            # Keep pose-specific suggestions out of the scene's persistent measurements.
-            thing = replace(thing, notes=thing.notes.copy())
-            table = self.config.geometry.table_z
-            thing.notes.append(
-                f"Low object. Measured top Z={thing.top:.4f} m, table Z={table:.4f} m "
-                f"({(thing.top - table) * 1000:.1f} mm apart). For a pinch, preview the grasp point within the object, "
-                "without adding a hover or tool offset."
-            )
-            for arm in ARMS:
-                tcp = self.pose(arm)[:3, 3]
-                if self._open_for_grasp(arm) and tcp[2] > thing.top and self._over_object(tcp, thing):
-                    yaw = thing.grip_yaw if thing.grip_yaw is not None else self.asked[arm][1]
-                    thing.notes.append(self._grasp_preview(arm, thing, thing.center_xyz[:2], yaw))
-        return thing
+        return self._perceive("measure", target, cams=cams)
 
     def _open_for_grasp(self, arm):
         state = self.arms[arm]
         return state["opening"] >= 0.95 and state["goal"] >= 0.95 and self.holding[arm] is not True
 
-    def _low_object(self, thing):
-        table = self.config.geometry.table_z
-        return (
-            thing.found
-            and thing.center_xyz is not None
-            and thing.size is not None
-            and thing.top is not None
-            and thing.on_z is not None
-            and abs(thing.on_z - table) <= 0.015
-            and table < thing.top <= table + 0.05
-        )
-
-    @staticmethod
-    def _over_object(target, thing):
-        return np.linalg.norm(target[:2] - thing.center_xyz[:2]) <= min(0.025, min(thing.size[:2]) / 2)
-
-    def _grasp_depth_note(self, arm, target, yaw):
-        """Distinguish a reachable hover from a pinch over a freshly measured low object."""
-        matches = [
-            t for t in self.things() if t.step == self.step and self._low_object(t) and self._over_object(target, t)
-        ]
-        if len(matches) != 1:
-            return None
-        thing = matches[0]
-        gap = target[2] - thing.top
-        if not 0.005 < gap <= 0.06:
-            return None
-        note = (
-            f"Hover only for Thing#{thing.id}. TCP is {gap * 1000:.0f} mm above measured top "
-            f"Z={thing.top:.4f} m. Changing pitch alone keeps this gap."
-        )
-        return note + " " + self._grasp_preview(arm, thing, target[:2], yaw)
-
-    def _grasp_preview(self, arm, thing, xy, yaw):
-        bottom = max(thing.on_z, self.config.geometry.table_z)
-        if thing.warning or thing.top - bottom <= 0.005:
-            return "Depth uncertain. Recheck the wrist mask and depth before descending."
-        # Aim just inside the measured surface. Check a straight descent with normal
-        # clearance and no finger flip. This plan is never sent to the controller.
-        z = round(thing.top - min(0.003, (thing.top - bottom) / 3), 4)
-        xyz = (round(float(xy[0]), 5), round(float(xy[1]), 5), z)
-        for pitch in (90, 85, 80, 75):
-            try:
-                plan = self.planner.plan_goto(
-                    arm,
-                    self.target,
-                    homogeneous(rotation_of(pitch, yaw, 0), xyz),
-                    path="line",
-                    gentle=True,
-                    suggest=False,
-                )
-            except ValueError:
-                continue
-            actual = self.planner.pose(arm, plan.goal)
-            if bottom < actual[2, 3] < thing.top:
-                return (
-                    f"Check alignment and preview robot.goto('{arm}', {xyz}, pitch={pitch}, yaw={yaw:g}, "
-                    "roll=0, path='line', gentle=True, dry_run=True) before closing."
-                )
-        return "No straight descent passed checks. Remeasure or change the approach."
-
     def things(self):
-        return [] if self.scene is None else self.scene.things()
+        return R.ThingList() if self.scene is None else R.ThingList(self.scene.things())
 
-    def _contact_note(self, target):
-        if self.scene is None:
-            return "No SAM3 measurement. Contact uses the requested coordinates only."
-        for thing in self.scene.things():
-            if (
-                thing.step == self.step
-                and thing.found
-                and thing.center_xyz is not None
-                and np.linalg.norm(target - thing.center_xyz) <= 0.06
-            ):
-                return f"Contact near measured Thing#{thing.id}."
-        raise ValueError("contact=True needs a measured object within 6 cm. Measure it again at this step.")
-
-    def _execute(self, plan):
+    def _execute(self, plan, watch=None):
         if self.steps_left is not None and plan.estimated_steps > self.steps_left:
             raise CallFailed("NotExecuted", "The complete checked path exceeds the remaining step budget.")
+        arm = plan.grip_arm
+        if arm:
+            start = self.pose(arm)
+            held = self.holding[arm]
+            goal = plan.goal[arm_slice(arm).stop]
+            opening = goal > 0.05
+            held_width = self.arms[arm]["width_m"]
+            releasing = self.arms[arm]["goal"] <= 0.05 and opening
         with self.stop.defer() if self.stop else nullcontext():
-            receipt = self.controller.execute(plan)
-            if plan.kind != "wait" and plan.estimated_steps:
-                self._refusals.clear()
-            if plan.kind != "wait":
-                self._failed_previews.clear()
-                self._last_preview = None
-                self.preview_reminder = ""
-            if arm := plan.grip_arm:
-                # A release warrants a visual check. Opening an empty or jammed
-                # gripper and the initial unknown state are not evidence of one.
-                if (
-                    (self.holding[arm] is True or self._last_grip.get(arm) == "possible_thin_object")
-                    and receipt["outcome"] in ("open", "reached")
-                    and receipt["final_opening"] > self.arms[arm]["opening"]
-                ):
-                    self.released_arms.add(arm)
-                self._last_grip[arm] = receipt["outcome"]
-                if receipt["outcome"] == "possible_thin_object":
-                    self.holding[arm] = None
-                elif plan.goal[arm_slice(arm).stop] <= 0.05 and receipt["outcome"] == "resistance_detected":
+            receipt = self.controller.execute(plan, watch=watch)
+            if arm:
+                outcome = receipt["outcome"]
+                if not opening and outcome == "resistance_detected":
                     self.holding[arm] = None if receipt["final_opening"] >= 0.95 else True
                 else:
                     self.holding[arm] = False
             self.read_state()
-            if plan.grip_arm and self.arms[arm]["goal"] <= 0.05 and not self.holding[arm]:
-                self.motion_stats["unconfirmed_grasps"] += 1
-            if plan.grip_arm and self.scene is not None and self.holding[arm] is not None:
-                method = self.scene.grasped if self.holding[arm] else self.scene.released
-                method(self.pose(arm), hand=arm)
-            self.step += plan.estimated_steps
+            if arm:
+                if opening and receipt["final_opening"] < goal - 0.05:
+                    caught = bool(
+                        held
+                        and receipt["final_opening"] < goal - RELEASE_SHORT
+                        and receipt["width_m"] < held_width + FREE_GAP_M
+                    )
+                    low = self.pose(arm)[2, 3] <= self.config.geometry.table_z + NEAR_TABLE_M
+                    receipt["release_note"] = short_open_note(receipt["final_opening"], low, caught)
+                    if caught and not watch.contact:
+                        receipt.setdefault("halt", "Blocked")
+                if not opening and not self.holding[arm]:
+                    self.motion_stats["unconfirmed_grasps"] += 1
+                if self.scene is not None:
+                    if releasing:
+                        self.scene.released(start, hand=arm)
+                    elif held and not self.holding[arm]:
+                        self.scene.released(self.pose(arm), hand=arm)
+                    elif not held and self.holding[arm]:
+                        pose = self.pose(arm)
+                        caught = (pose[:3, 3].copy(), self.step + receipt.get("steps", plan.estimated_steps))
+                        self.caught[arm] = caught
+                        self.closes.append(caught)
+                        self.scene.grasped(pose, hand=arm)
+            self.step += receipt.get("steps", plan.estimated_steps)
             self.log({"kind": "piper_execution", "step": self.step, "report": receipt})
             self.record_state({"step": self.step, "arms": self.arms, "execution": receipt})
         return receipt
@@ -355,17 +297,26 @@ class DualArmHost:
         if by is not None:
             target = target + point_of(by)
         requested = tuple(number(v, name) for v, name in zip((pitch, yaw, roll), ("pitch", "yaw", "roll")))
-        old = self.asked[arm] if self.asked[arm] is not None else angles_of(before[:3, :3])
+        old = self.asked[arm]
         angles = tuple(a if b is None else b for a, b in zip(old, requested))
-        rotation = (
-            (self.aim[arm] if self.aim[arm] is not None else before[:3, :3])
-            if all(v is None for v in requested)
-            else rotation_of(*angles)
-        )
-        goal = None if grip is None else opening_of(grip)
-        allow_flip = roll is None and angles[0] >= 85 and self._open_for_grasp(arm)
-
-        preview_key = (arm, tuple(target), angles, path, goal, bool(gentle), bool(contact), allow_flip)
+        goal = None if grip is None else parse_opening(grip)
+        opening = self.arms[arm]["goal"] if goal is None else goal
+        alias, kept = self.alias[arm], None
+        if (
+            alias is not None
+            and yaw is not None
+            and roll is None
+            and self.arms[arm]["goal"] <= 0.05
+            and opening <= 0.05
+            and abs(angles[0]) >= FLIP_PITCH
+            and abs(wrap_deg(angles[1] - alias[0])) <= ALIAS_DEG
+        ):
+            kept = angles[1]
+            angles = (angles[0], wrap_deg(alias[1] + kept - alias[0]), angles[2])
+        # The displayed yaw folds roll near vertical. Reuse the exact aim for the same request.
+        same = all(abs(wrap_deg(a - b)) <= SAME_DEG for a, b in zip(angles, old))
+        rotation = self.aim[arm] if same else rotation_of(*angles)
+        allow_flip = roll is None and abs(angles[0]) >= FLIP_PITCH and opening >= 0.9 and self._open_for_grasp(arm)
 
         def build():
             return self.planner.plan_goto(
@@ -380,11 +331,9 @@ class DualArmHost:
                 measured_opening=self.arms[arm]["opening"],
             )
 
-        move = self._move(arm, target, rotation, angles, goal, path, dry_run, build, preview_key, contact)
-        if dry_run and not contact and self._open_for_grasp(arm) and target[2] < before[2, 3]:
-            if note := self._grasp_depth_note(arm, target, angles[1]):
-                move.notes.append(note)
-                self.preview_reminder = str(move)
+        move = self._move(arm, target, rotation, angles, goal, path, dry_run, build, contact)
+        if kept is not None and (move.moved or move.reached):
+            move.notes.append(f"Kept the fingers' heading, yaw {angles[1]:.0f}. Pass roll=0 to turn to yaw {kept:.0f}.")
         return move
 
     def arc(self, arm, center, angle, *, axis=(0, 0, 1), grip=None, speed=None, dry_run=False):
@@ -393,7 +342,7 @@ class DualArmHost:
         if angle is None or not 0 < abs(angle) <= 180:
             raise Refused("Arc angle must be nonzero and within ±180 degrees")
         turn = axis_of(axis) * math.radians(angle)
-        goal = None if grip is None else opening_of(grip)
+        goal = None if grip is None else parse_opening(grip)
         speed = speed_of(speed)
         self.read_state()
         end = arc_pose(self.planner.pose(arm, self.target), center, turn)
@@ -410,25 +359,19 @@ class DualArmHost:
                 measured_opening=self.arms[arm]["opening"],
             )
 
-        preview_key = (arm, "arc", tuple(center), tuple(turn), speed, goal)
-        return self._move(arm, end[:3, 3], rotation, angles_of(rotation), goal, "arc", dry_run, build, preview_key)
+        return self._move(arm, end[:3, 3], rotation, angles_of(rotation), goal, "arc", dry_run, build)
 
-    def _move(self, arm, target, rotation, angles, goal, path, dry_run, build, key, contact=False):
+    def _move(self, arm, target, rotation, angles, goal, path, dry_run, build, contact=False):
         before = self.pose(arm)
-        # Cache only rejected plans, never an executable trajectory. Recheck contact
-        # evidence on every call because a new measurement can change it without motion.
-        cached = self._failed_previews.get(key)
-        repeated = key == self._last_preview
-        self._last_preview = key if dry_run else None
 
-        def refused(reason, alternatives=(), *, remember=True):
+        def refused(reason, alternatives=()):
             result = R.Move(
                 arm,
                 False,
                 False,
-                tuple(target),
+                tuple(map(float, target)),
                 angles,
-                tuple(before[:3, 3]),
+                tuple(map(float, before[:3, 3])),
                 shown_angles(before[:3, :3]),
                 path=path,
                 dry_run=bool(dry_run),
@@ -439,79 +382,132 @@ class DualArmHost:
             if not dry_run:
                 raise CallFailed("NotExecuted", str(result)) from None
             self.motion_stats["unreachable_previews"] += 1
-            if not remember:
-                return result
-            count = cached[2] + 1 if cached else 1
-            self._failed_previews[key] = (reason, alternatives, count)
-            if count >= 2:
-                reminder = f"Same failed preview {count} times without moving. "
-                if count >= 5:
-                    reminder += "Replan from a new waypoint or finish with status stuck."
-                elif count >= 3 and alternatives:
-                    reminder += "Preview a path-checked alternative below."
-                else:
-                    reminder += "Change the pose or path."
-                result.notes.append(reminder)
-            if count >= 2 or alternatives:
-                self.preview_reminder = str(result)
             return result
 
-        try:
-            contact_note = self._contact_note(target) if contact else None
-        except ValueError as exc:
-            return refused(str(exc), remember=False)
-        if cached and (dry_run or (repeated and path != "arc")):
-            reason, alternatives, _ = cached
-            if not dry_run:
-                reason = f"Already rejected in preview. {reason}"
-            return refused(reason, alternatives)
         try:
             plan = build()
         except IKFailure as exc:
             return refused(exc.reason, exc.alternatives)
         except ValueError as exc:
             return refused(str(exc))
+        if plan.raise_m:
+            target = target + [0, 0, plan.raise_m]
         if plan.flipped:
             rotation = finger_flip(rotation)
         executed_angles = shown_angles(rotation) if plan.flipped else angles
         notes = list(plan.notes)
-        if contact_note:
-            notes.append(contact_note)
-        if dry_run:
-            actual = self.planner.pose(arm, plan.goal)
-        else:
-            report = self._execute(plan)
-            if goal is not None:
-                notes.append(f"Gripper {report['outcome']}, measured {report['width_m']:.4f} m.")
+        if self.scene is not None and (warning := path_note(self, arm, plan, target, goal)):
+            notes.append(warning)
+        command = self.planner.pose(arm, plan.goal)
+        actual = command
+        steps, skipped = plan.estimated_steps, 0
+        dropped = blocked = False
+        lag_mm, halt = 0.0, ""
+        if not dry_run:
+            state = self.arms[arm]
+            carry = self.holding[arm] and (goal is None or goal <= 0.05)
+            descending = target[2] < before[2, 3] - DESCENT_M
+            above = command[2, 3] + DESCENT_M if descending else -math.inf
+            watch = MotionWatch(self, arm, carry, above, contact=contact)
+            report = self._execute(plan, watch)
+            steps, skipped = report.get("steps", steps), report.get("skipped", 0)
+            halt = report.get("halt", "")
+            if "release_note" in report:
+                notes.append(report["release_note"])
             self.asked[arm], self.aim[arm] = executed_angles, rotation.copy()
+            if plan.flipped:
+                self.alias[arm] = (angles[1], executed_angles[1])
+            elif self.alias[arm] and abs(wrap_deg(angles[1] - self.alias[arm][0])) <= ALIAS_DEG:
+                self.alias[arm] = None
             actual = self.pose(arm)
+            dropped = bool(carry and self.holding[arm] is False)
+            if dropped or halt == "Dropped":
+                notes.insert(
+                    0, "The gripper closed on the way. What it held may have slipped out. Look before continuing."
+                )
+                if not contact and not descending and self.arms[arm]["opening"] <= DROP_READING:
+                    halt = "Dropped"
+            short = self.planner.pose(arm, report.get("command", self.target))[:3, 3] - actual[:3, 3]
+            lag = float(np.linalg.norm(short))
+            if halt == "Blocked" and watch.stall.lag > lag:
+                short, lag = watch.stall.short, watch.stall.lag
+            lag_mm = lag * 1000
+            blocked = lag_mm > 1000 * BLOCK_LAG_M
+            self.tips[arm] = self.short[arm] = None
+            if blocked:
+                way = held_way(short, target - before[:3, 3])
+                notes.append(f"Held {way}, {lag_mm:.0f} mm behind its command.")
+                rounded_lag = round(lag_mm)
+                if not contact and not halt and rounded_lag > round(1000 * RAISE_LAG_M):
+                    halt = "Blocked"
+                if (
+                    not contact
+                    and way == "up"
+                    and rounded_lag >= SUSPECT_LAG_MM
+                    and target[2] <= before[2, 3] - DESCENT_M
+                    and state["goal"] > 0.05
+                    and state["opening"] >= 0.3
+                    and self.arms[arm]["goal"] > 0.05
+                ):
+                    self.short[arm] = rounded_lag
+                    if not halt and rounded_lag > round(1000 * OPEN_RAISE_LAG_M):
+                        self.tips[arm] = rounded_lag
+                        notes.append(
+                            "The open fingertips may be resting on something. The next close here is refused once."
+                        )
         err_mm = float(np.linalg.norm(actual[:3, 3] - target) * 1000)
         err_deg = math.degrees(angle_between(actual[:3, :3], rotation))
         return R.Move(
             arm,
-            err_mm <= 10 and err_deg <= 5,
+            bool(dry_run) or (err_mm <= 1000 * REACH_M and err_deg <= REACH_DEG),
             not dry_run,
-            tuple(target),
-            executed_angles,
-            tuple(actual[:3, 3]),
+            tuple(target) if dry_run else _rounded(target),
+            angles,
+            tuple(actual[:3, 3]) if dry_run else _rounded(actual[:3, 3]),
             shown_near(actual[:3, :3], executed_angles),
             err_mm=err_mm,
             err_deg=err_deg,
-            steps=plan.estimated_steps,
+            steps=steps,
             path=plan.kind,
+            blocked=blocked,
+            dropped=dropped,
+            lag_mm=lag_mm,
+            halt=halt,
+            skipped=skipped,
             dry_run=bool(dry_run),
             notes=notes,
             steps_left=self.steps_left,
         )
 
     def gripper(self, arm, opening):
-        arm, goal = self._arm(arm), opening_of(opening)
+        arm, goal = self._arm(arm), parse_opening(opening)
         self.read_state()
+        if goal <= 0.05 and self.tips[arm] is not None:
+            rest, self.tips[arm] = self.tips[arm], None
+            state = self.arms[arm]
+            return R.Grip(
+                arm,
+                state["opening"],
+                state["width_m"],
+                False,
+                goal=goal,
+                steps_left=self.steps_left,
+                refused=True,
+                halt="Blocked",
+                notes=[f"The last descent ended {rest} mm short. Check the fingertips before closing again."],
+            )
         plan = self.planner.plan_gripper(arm, self.target, goal, self.arms[arm]["opening"])
-        receipt = self._execute(plan)
-        notes = [f"{receipt['outcome']}, measured force {receipt['force_n']:.2f} N. Verify in a wrist picture."]
-        if receipt["outcome"] == "possible_thin_object":
-            notes.append("A thin object may be between the fingers. Inspect the wrist view before reopening.")
+        receipt = self._execute(plan, MotionWatch(self, arm))
+        notes = []
+        if goal <= 0.05:
+            short, self.short[arm] = self.short[arm], None
+            if short is not None and self.holding[arm]:
+                notes.append(
+                    f"it closed where the open descent stopped {short} mm short, held up on something: "
+                    "check how it sits (its width, a picture) before carrying it far"
+                )
+        if "release_note" in receipt:
+            notes.append(receipt["release_note"])
         elif receipt["outcome"] == "closed_without_confirmed_object":
             z = self.pose(arm)[2, 3]
             notes.append(
@@ -529,6 +525,7 @@ class DualArmHost:
             goal=goal,
             steps_left=self.steps_left,
             notes=notes,
+            halt=receipt.get("halt", ""),
         )
 
     def home(self, arm="both"):
@@ -538,20 +535,34 @@ class DualArmHost:
             plan = self.planner.plan_home(arm, self.target, self.start)
         except ValueError as exc:
             raise CallFailed("NotExecuted", str(exc)) from None
+        held = [a for a in sides if self.holding[a]]
         self._execute(plan)
+        drops = [f"{a}: the gripper closed on the way. Look for the object." for a in held if not self.holding[a]]
         offsets = {}
         for a in sides:
+            self.tips[a] = self.short[a] = None
             pose = self.pose(a)
             offsets[a] = (
                 float(np.linalg.norm(pose[:3, 3] - self.start_pose[a][:3, 3]) * 1000),
                 math.degrees(angle_between(pose[:3, :3], self.start_pose[a][:3, :3])),
             )
-            self.asked[a], self.aim[a] = angles_of(pose[:3, :3]), pose[:3, :3].copy()
-        return R.Homing(offsets, steps=plan.estimated_steps, steps_left=self.steps_left, notes=list(plan.notes))
+            self.alias[a] = None
+            self.asked[a], self.aim[a] = shown_angles(pose[:3, :3]), pose[:3, :3].copy()
+        return R.Homing(
+            offsets,
+            steps=plan.estimated_steps,
+            steps_left=self.steps_left,
+            notes=drops + list(plan.notes),
+            dropped=bool(drops),
+        )
 
     def wait(self, n):
-        if isinstance(n, bool) or not isinstance(n, (int, np.integer)) or not 1 <= n <= 200:
-            raise Refused("wait requires a whole number of steps from 1 to 200")
+        try:
+            n = int(n)
+        except (ValueError, TypeError, OverflowError):
+            raise Refused("wait(n): n is a whole number of steps, 1..200") from None
+        if not 1 <= n <= 200:
+            raise Refused("wait(n): n is a number of steps, 1..200")
         self.read_state()
         dt = self.config.control.step_s
         self._execute(MotionPlan(self.target, self.target, (), "wait", dt, wait_s=n * dt))
@@ -559,19 +570,25 @@ class DualArmHost:
 
     def to_world(self, cam, xy, *, z=None, pair=None):
         cam = check_cam(cam)
-        names = [cam] if pair is None else [cam, check_cam(pair[0])]
+        names = [cam]
+        if pair is not None:
+            try:
+                names.append(check_cam(pair[0]))
+            except (IndexError, TypeError, KeyError):
+                raise Refused("to_world(pair=(cam2, (x2, y2))): a pixel of the same point in another camera") from None
         return spot(self.refresh(names, geometry=True), cam, xy, z=z, pair=pair, check_cam=check_cam)
 
     def to_pixel(self, xyz, cam="head"):
         cam = check_cam(cam)
-        return self.refresh([cam], geometry=True)[cam].camera.pixel(point_of(xyz))
+        px = self.refresh([cam], geometry=True)[cam].camera.pixel(point_of(xyz))
+        return None if px is None else (round(px[0], 1), round(px[1], 1))
 
     def task(self):
         return R.TaskInfo(
             self.instruction,
             self.step,
             self.step_limit,
-            {a: (tuple(p[:3, 3]), shown_angles(p[:3, :3])) for a, p in self.start_pose.items()},
+            {a: (_rounded(p[:3, 3], 3), shown_angles(p[:3, :3])) for a, p in self.start_pose.items()},
             self.task_name,
         )
 
@@ -582,12 +599,12 @@ class DualArmHost:
             pose, start = self.pose(arm), self.start_pose[arm]
             arms[arm] = R.ArmStatus(
                 arm,
-                tuple(pose[:3, 3]),
+                _rounded(pose[:3, 3]),
                 shown_angles(pose[:3, :3]),
-                state["opening"],
-                state["goal"],
+                round(state["opening"], 3),
+                float(state["goal"]),
                 state["holding"],
-                state["joints"],
+                _rounded(state["joints"]),
                 float(np.linalg.norm(pose[:3, 3] - start[:3, 3])),
                 math.degrees(angle_between(pose[:3, :3], start[:3, :3])),
             )
@@ -616,13 +633,7 @@ class DualArmHost:
         views = self.refresh(names)
         rendered, notes = [], []
         for cam in names:
-            outlines = []
-            for item in R.mask_items(masks) if masks is not None else []:
-                mask = item.masks.get(cam) if isinstance(item, R.Thing) else item
-                if not isinstance(mask, (R.Mask, type(None))):
-                    raise Refused("look masks must be Masks or Things")
-                if mask is not None and mask.cam == cam:
-                    outlines.append((mask.pixels, f"#{mask.id} {mask.label}"))
+            outlines = RobotHost._outlines(self, masks, cam)
             image, extra = overlay.render(
                 views[cam].image,
                 cam=cam,
@@ -638,16 +649,17 @@ class DualArmHost:
             rendered.append((cam, image))
             notes.extend(extra)
         extras = [name for name, on in (("grid", grid), ("marks", marks), ("outlines", masks), ("crop", crop)) if on]
-        what = ", ".join(names) + (f" ({', '.join(extras)})" if extras else "")
+        detail = f" ({', '.join(extras)})" if extras else ""
+        what = ", ".join(names) + detail
         suffix = f" — {note}" if note else ""
         if tile and len(rendered) > 1:
             self.attach(
                 "look",
                 overlay.side_by_side([im for _, im in rendered]),
-                f"look: {what} (side by side){suffix}",
+                f"look: {what}{suffix} (side by side)",
             )
             what += ", side by side"
         else:
             for cam, image in rendered:
-                self.attach("look", image, f"look: {cam}{suffix}")
+                self.attach("look", image, f"look: {cam}{detail}{suffix}")
         return R.Picture(cams=names, what=what, notes=notes)

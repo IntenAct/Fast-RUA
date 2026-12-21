@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import time
 from contextlib import closing
 from pathlib import Path
@@ -210,6 +211,9 @@ def main(argv=None):
             return 0
         options = json.loads(args.config.read_text()) if args.config else {}
         defaults = json.loads((CONFIG_DIR / "piper.settings.example.json").read_text())
+        # The non-streaming evaluation preset is for OpenAI chat. Anthropic requires streaming.
+        if os.environ.get("RUA_HARNESS_API", options.get("api", defaults["api"])) == "anthropic":
+            defaults["stream"] = True
         settings = EpisodeSettings.from_config(defaults | options)
         if args.api_base:
             settings.api_base = args.api_base

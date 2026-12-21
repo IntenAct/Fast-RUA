@@ -117,7 +117,7 @@ Before running a single move command, pass these three checks:
 
 - **Single-arm RGB-D manipulator** *(most common: UR5e/UR10e, xArm, Kinova Gen3, KUKA, Flexiv, ARX, YAM, SO-101)*:
   Mirror **`harness/src/rua_harness/real/franka/`** (`robolab_proxy.py`, `robolab.py`, `cameras.py`, `controller.py`, `table_guard.py`, `session.py`, `__main__.py`). Subclass `ArmHost` so you inherit `find`, `measure`, `to_world`, `to_pixel`, `look`, `image`, `depth`, and `camera` for free.
-- **Dual-arm manipulator** *(e.g., dual-arm ALOHA / ARX / piper / YAM bimanual tabletop rigs)*:
+- **Dual-arm manipulator** *(e.g., dual-arm ALOHA / ARX / Piper / YAM bimanual tabletop rigs)*:
   Yes — Fast-RUA checkpoints are trained on both single-arm (LIBERO / RoboCasa / RoboLab) and **dual-arm** (RoboDojo / RoboTwin) traces. Use **`harness/src/rua_harness/real/franka/`** for physical safety rails (`allow_motion` gate, `table_guard.py`, `operator_stop.py`, `cameras.py`), paired with the dual-arm `robot.*` API contract (`arm="left"|"right"`) from **`harness/src/rua_harness/robot/proxy.py`** and **`harness/src/rua_harness/benches/robotwin/`** (`proxy.py`, `host.py`), and copy your prompt starting from `harness/prompts/robotwin/` or `harness/prompts/robodojo/`. Make sure to calibrate **both arm bases** in one shared world frame plus **both wrist cameras** (`left_wrist` and `right_wrist`).
 
 ### Minimal File Set in `harness/src/rua_harness/real/<your_robot>/`

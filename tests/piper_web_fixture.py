@@ -87,6 +87,11 @@ def install_test_model(app, config):
 def main():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
+        os.environ["HOME"] = str(root)
+        for size in ("4B", "9B"):
+            model = root / "models" / f"Fast-RUA-{size}-SFT"
+            model.mkdir(parents=True)
+            (model / "config.json").write_text("{}")
         settings.CONFIG = root / "config.json"
         settings.PRIVATE = launcher.PRIVATE = root
         settings.RUNS = root / "runs"
@@ -102,7 +107,7 @@ def main():
             sam3=False,
             remote="",
             remote_sam3="",
-            model_path=str(root / "no-model"),
+            model_path=str(root / "models/Fast-RUA-4B-SFT"),
         )
         settings.save(config)
         records = settings.results(config) / "piper-example"

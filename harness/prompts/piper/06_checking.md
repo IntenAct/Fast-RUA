@@ -1,9 +1,9 @@
-# 6. Checking
+# 6. Checking and recovering
 
-End the placement cell after opening the gripper and any necessary retreat. During a release check, compare the latest pictures to the task card. If the task is complete, call `finish` with status `done` immediately. An object resting inside an open box may extend above its rim. If a required part is still missing or hidden, call the native `continue_task` tool with a specific `reason`. Python resumes on the next reply. A release alone does not prove success.
+Check each key result before the next action. Several motions in one cell are fine when your code checks the results between them. If a move falls short or the grip is uncertain, inspect the scene with `robot.look` before continuing. A hardware fault ends the episode.
 
-For thin objects such as paper, `holding is None` with a small gap means the grasp is uncertain. Check the wrist picture before reopening. Use `is None` to distinguish uncertain feedback from `False`.
+`Grip.width_m` is measured. Resistance may come from an obstruction. After closing, `holding is None` means the jaws stayed almost fully open. A fully closed reading gives `holding=False` even when thin paper or cloth might be between the fingers. Inspect the wrist picture before reopening and after lifting.
 
-Keep analysis to one to five sentences about the observation, next action and how to verify it. Inspect `Move.ok`, `.moved`, `.at`, `.angles`, `.notes` and `.steps_left`. A refused motion skips the rest of the cell. Never retry a fault. A dry run spends no steps. `Grip.width_m` is measured; `.holding` is inferred and may be `None`. Resistance can also come from an obstruction. Verify the object in the wrist view and again after lifting or releasing. Report uncertainty honestly.
+For placement, open the gripper fully and check where the object rests. For a holding task, check the object while it is held as requested. For a task with several parts, verify that all required conditions still hold together.
 
-Choose exactly one top-level tool per reply. If a Python result verifies the requested final state, your very next reply must call the native `finish` tool with only `status` (`"done"`, or `"stuck"` / `"keep_partial"` / `"no_budget"`) and `summary` (a brief factual summary of what you verified). Leave the verified pose untouched, and only call `robot.home()` if the task asks for a return. Assigning a variable named `finish` or printing a dictionary in Python cannot end the episode. Only the `python` tool accepts the `code` parameter.
+Before the tool call, you may use one to five short sentences to summarize the observations and what you will do next. Then make one native tool call. Use `python` to continue or `finish` to end with `status` and a factual `summary`. Use `done` for a verified result, otherwise `stuck`, `keep_partial` or `no_budget`. Report uncertainty honestly.

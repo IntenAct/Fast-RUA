@@ -37,29 +37,54 @@ TOOL_TEXT_MAX = 16_000
 PICTURES_PER_TURN = 8
 
 TOOLS = [
-    {"type": "function", "function": {
-        "name": "python",
-        "description": ("Run Python code in your persistent session (`robot`, `np` and `math` are defined; "
-                        "variables stay between calls). Returns what the code printed, the value of a final "
-                        "expression, and any error. Pictures from robot.look() follow the result."),
-        "parameters": {"type": "object", "properties": {
-            "code": {"type": "string", "description": "Python code to run."}},
-            "required": ["code"]}}},
-    {"type": "function", "function": {
-        "name": "finish",
-        "description": ("End the episode now; the scene is judged as it is. The episode ends by itself the moment "
-                        "the task is complete, so only call this when nothing you can still do would raise the "
-                        "score."),
-        "parameters": {"type": "object", "properties": {
-            "status": {"type": "string", "enum": ["no_budget", "stuck", "keep_partial"],
-                       "description": ("no_budget: what is left cannot cover another attempt; stuck: no way "
-                                       "forward; keep_partial: more attempts would risk the partial result.")},
-            "summary": {"type": "string", "description": "What was achieved and what is missing."}},
-            "required": ["status", "summary"]}}},
+    {
+        "type": "function",
+        "function": {
+            "name": "python",
+            "description": (
+                "Run Python code in your persistent session (`robot`, `np` and `math` are defined; "
+                "variables stay between calls). Returns what the code printed, the value of a final "
+                "expression, and any error. Pictures from robot.look() follow the result."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {"code": {"type": "string", "description": "Python code to run."}},
+                "required": ["code"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "finish",
+            "description": (
+                "End the episode now; the scene is judged as it is. The episode ends by itself the moment "
+                "the task is complete, so only call this when nothing you can still do would raise the "
+                "score."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "enum": ["no_budget", "stuck", "keep_partial"],
+                        "description": (
+                            "no_budget: what is left cannot cover another attempt; stuck: no way "
+                            "forward; keep_partial: more attempts would risk the partial result."
+                        ),
+                    },
+                    "summary": {"type": "string", "description": "What was achieved and what is missing."},
+                },
+                "required": ["status", "summary"],
+            },
+        },
+    },
 ]
 
-NUDGE = ("The episode is still running, so the task is not complete yet (it ends by itself the moment it is). "
-         "Continue with the python tool; call finish only if nothing you can still do would raise the score.")
+NUDGE = (
+    "The episode is still running, so the task is not complete yet (it ends by itself the moment it is). "
+    "Continue with the python tool; call finish only if nothing you can still do would raise the score."
+)
 
 
 @dataclass
@@ -111,7 +136,7 @@ class Settings:
     script: str = ""
 
     @classmethod
-    def from_config(cls, cfg: dict[str, Any]) -> "Settings":
+    def from_config(cls, cfg: dict[str, Any]) -> Settings:
         """deploy.yml values, overridden by RUA_HARNESS_<NAME> environment variables."""
         out = cls()
         for f in fields(cls):
@@ -190,44 +215,75 @@ class Episode:
         self.open_s = round(self.t_agent - self.t0, 1)
         self.deadline = self.t_agent + session.deadline_budgets * s.budget_s
         self.tools = session.tools()
-        self.conv = Conversation(cards.system_prompt(session.prompt_folder(), variant=session.prompt_variant()),
-                                 images_max=s.images_max, images_low=s.images_low,
-                                 bytes_max=s.images_bytes_max, quality=s.jpeg_quality)
+        self.conv = Conversation(
+            cards.system_prompt(session.prompt_folder(), variant=session.prompt_variant()),
+            images_max=s.images_max,
+            images_low=s.images_low,
+            bytes_max=s.images_bytes_max,
+            quality=s.jpeg_quality,
+        )
         if s.script:
             from .script import ScriptGateway
 
             self.gateway = ScriptGateway(s.script.format(**session.labels()), log=self.rec.event)
         elif s.api == "anthropic":
-            self.gateway = AnthropicGateway(s.api_base, s.api_key(), s.model, display=s.thinking_display,
-                                            reasoning_effort=s.reasoning_effort, max_tokens=s.max_tokens,
-                                            request_timeout_s=s.request_timeout_s, stream=s.stream, log=self.rec.event,
-                                            ca_file=s.ca_file or None)
+            self.gateway = AnthropicGateway(
+                s.api_base,
+                s.api_key(),
+                s.model,
+                display=s.thinking_display,
+                reasoning_effort=s.reasoning_effort,
+                max_tokens=s.max_tokens,
+                request_timeout_s=s.request_timeout_s,
+                stream=s.stream,
+                log=self.rec.event,
+                ca_file=s.ca_file or None,
+            )
         elif s.api == "openai":
             gateway_type = Gateway
             if s.responses:
                 from .responses import ResponsesGateway
+
                 gateway_type = ResponsesGateway
-            self.gateway = gateway_type(s.api_base, s.api_key(), s.model, reasoning_effort=s.reasoning_effort,
-                                   max_tokens=s.max_tokens, request_timeout_s=s.request_timeout_s, stream=s.stream,
-                                   log=self.rec.event, ca_file=s.ca_file or None, proxy=s.api_proxy or None)
+            self.gateway = gateway_type(
+                s.api_base,
+                s.api_key(),
+                s.model,
+                reasoning_effort=s.reasoning_effort,
+                max_tokens=s.max_tokens,
+                request_timeout_s=s.request_timeout_s,
+                stream=s.stream,
+                log=self.rec.event,
+                ca_file=s.ca_file or None,
+                proxy=s.api_proxy or None,
+            )
         else:
             raise ValueError(f"unknown api {s.api!r}: use openai or anthropic")
-        self.kernel = Kernel(self.rec.workspace, session.dispatch, cpu_s=s.cell_cpu_s, idle_s=s.cell_idle_s,
-                             total_s=s.cell_total_s, proxy=session.proxy, log=self.rec.event,
-                             timing=session.timing)
+        self.kernel = Kernel(
+            self.rec.workspace,
+            session.dispatch,
+            cpu_s=s.cell_cpu_s,
+            idle_s=s.cell_idle_s,
+            total_s=s.cell_total_s,
+            proxy=session.proxy,
+            log=self.rec.event,
+            timing=session.timing,
+        )
         self.kernel.start()
         text, self.used = session.card(s)
-        text += (f"\nYou have up to {s.max_turns} replies and {s.budget_s / 60:.0f} minutes for this episode; "
-                 f"{session.timing_note()}\n")
-        pictures = [self._keep(self.conv.picture(image, f"{cam} at the start", pinned=True, kind=f"start_{cam}"))
-                    for cam, image in session.start_pictures()]
+        text += (
+            f"\nYou have up to {s.max_turns} replies and {s.budget_s / 60:.0f} minutes for this episode; "
+            f"{session.timing_note()}\n"
+        )
+        pictures = [
+            self._keep(self.conv.picture(image, f"{cam} at the start", pinned=True, kind=f"start_{cam}"))
+            for cam, image in session.start_pictures()
+        ]
         self.conv.user(text, pictures)
         self.rec.write_text("prompt.md", self.conv.messages[0]["content"] + "\n\n" + text)
-        self.rec.event({"kind": "start", "settings": self._settings_record(), "card": self.used,
-                        "perception": session.perception})
-
-    def _ask_model(self, messages):
-        return self.gateway.ask(messages, self.tools, deadline=self.deadline, stop=lambda: self.session.over)
+        self.rec.event(
+            {"kind": "start", "settings": self._settings_record(), "card": self.used, "perception": session.perception}
+        )
 
     def _loop(self) -> None:
         s = self.s
@@ -245,10 +301,18 @@ class Episode:
                 return
             dropped = self.conv.trim()
             if dropped:
-                self.rec.event({"kind": "pictures_dropped", "numbers": dropped, "total": self.conv.dropped,
-                                "thinking_cleared": self.conv.thinking_cleared})
+                self.rec.event(
+                    {
+                        "kind": "pictures_dropped",
+                        "numbers": dropped,
+                        "total": self.conv.dropped,
+                        "thinking_cleared": self.conv.thinking_cleared,
+                    }
+                )
             try:
-                reply = self._ask_model(self.conv.wire())
+                reply = self.gateway.ask(
+                    self.conv.wire(), self.tools, deadline=self.deadline, stop=lambda: self.session.over
+                )
             except GatewayError as exc:
                 self.end = {"time": "time_limit", "stopped": "episode_over"}.get(exc.kind, "gateway_error")
                 if exc.kind in ("refused", "failing"):
@@ -258,12 +322,25 @@ class Episode:
             for k in self.tokens:
                 self.tokens[k] += reply.usage.get(k, 0)
             calls = [self._normalise(c, i) for i, c in enumerate(reply.calls)]
-            self.conv.assistant(reply.text, calls, reply.raw_message.get("_blocks"),
-                                reply.reasoning if self.s.history_reasoning and self.s.api == "openai" else None)
-            self.rec.event({"kind": "reply", "turn": self.turns, "text": reply.text,
-                            "reasoning": reply.reasoning, "calls": [c["function"]["name"] for c in calls],
-                            "finish_reason": reply.finish_reason, "usage": reply.usage,
-                            "seconds": round(reply.seconds, 2), "attempts": reply.attempts})
+            self.conv.assistant(
+                reply.text,
+                calls,
+                reply.raw_message.get("_blocks"),
+                reply.reasoning if self.s.history_reasoning and self.s.api == "openai" else None,
+            )
+            self.rec.event(
+                {
+                    "kind": "reply",
+                    "turn": self.turns,
+                    "text": reply.text,
+                    "reasoning": reply.reasoning,
+                    "calls": [c["function"]["name"] for c in calls],
+                    "finish_reason": reply.finish_reason,
+                    "usage": reply.usage,
+                    "seconds": round(reply.seconds, 2),
+                    "attempts": reply.attempts,
+                }
+            )
             if not calls:
                 if nudges <= 0:
                     self.end = "no_tool_call"
@@ -287,7 +364,8 @@ class Episode:
                 pics = self.turn_pictures[-PICTURES_PER_TURN:]
                 skipped = len(self.turn_pictures) - len(pics)
                 intro = "Pictures from robot.look() in this turn" + (
-                    f" (the first {skipped} were left out: at most {PICTURES_PER_TURN} per turn)" if skipped else "")
+                    f" (the first {skipped} were left out: at most {PICTURES_PER_TURN} per turn)" if skipped else ""
+                )
                 self.conv.user(intro + ":", pics)
             self.session.pictures_shown()
             if self.finish is not None:
@@ -296,10 +374,16 @@ class Episode:
 
     def _normalise(self, call: dict[str, Any], index: int) -> dict[str, Any]:
         function = call.get("function") or {}
-        return {"id": call.get("id") or f"call_{self.turns}_{index}", "type": "function",
-                "function": {"name": str(function.get("name") or ""),
-                             "arguments": function.get("arguments") if isinstance(function.get("arguments"), str)
-                             else json.dumps(function.get("arguments") or {})}}
+        return {
+            "id": call.get("id") or f"call_{self.turns}_{index}",
+            "type": "function",
+            "function": {
+                "name": str(function.get("name") or ""),
+                "arguments": function.get("arguments")
+                if isinstance(function.get("arguments"), str)
+                else json.dumps(function.get("arguments") or {}),
+            },
+        }
 
     def _answer(self, call: dict[str, Any]) -> str:
         before = self.session.timing()
@@ -310,11 +394,18 @@ class Episode:
             elapsed = time.monotonic() - started
             after = self.session.timing()
             counters = {k: round(max(0.0, v - before.get(k, 0.0)), 6) for k, v in after.items()}
-            self.rec.event({"kind": "tool_call_timing", "turn": self.turns,
-                            "name": call["function"]["name"], "call_id": call.get("id"),
-                            "s": round(elapsed, 6), **counters,
-                            "non_sim_s": round(max(0.0, elapsed - counters.get("simulator_s", 0)), 6),
-                            "host_s": round(max(0.0, elapsed - counters.get("simulator_wait_s", 0)), 6)})
+            self.rec.event(
+                {
+                    "kind": "tool_call_timing",
+                    "turn": self.turns,
+                    "name": call["function"]["name"],
+                    "call_id": call.get("id"),
+                    "s": round(elapsed, 6),
+                    **counters,
+                    "non_sim_s": round(max(0.0, elapsed - counters.get("simulator_s", 0)), 6),
+                    "host_s": round(max(0.0, elapsed - counters.get("simulator_wait_s", 0)), 6),
+                }
+            )
 
     def _answer_inner(self, call: dict[str, Any]) -> str:
         name = call["function"]["name"]
@@ -355,17 +446,30 @@ class Episode:
         text = _clip(text.strip("\n") or "(no output)")
         after = session.step
         moved = after is not None and before is not None and after != before
-        status = [f"step {after} of {session.step_limit}" if after is not None else "",
-                  f"reply {self.turns} of {self.s.max_turns}"]
+        status = [
+            f"step {after} of {session.step_limit}" if after is not None else "",
+            f"reply {self.turns} of {self.s.max_turns}",
+        ]
         if result.restarted:
             status.append("the Python session was restarted")
         text += "\n— " + " · ".join(x for x in status if x)
         if result.stopped or session.over:
             text += "\n" + self._over_text()
-        self.rec.cell(number, code, {"output": result.output, "error": result.error, "stopped": result.stopped,
-                                     "restarted": result.restarted, "seconds": round(result.elapsed, 2),
-                                     "calls": result.calls, "step_before": before, "step_after": after,
-                                     "turn": self.turns})
+        self.rec.cell(
+            number,
+            code,
+            {
+                "output": result.output,
+                "error": result.error,
+                "stopped": result.stopped,
+                "restarted": result.restarted,
+                "seconds": round(result.elapsed, 2),
+                "calls": result.calls,
+                "step_before": before,
+                "step_after": after,
+                "turn": self.turns,
+            },
+        )
         if moved:
             self.rec.frames(f"cell{number:03d}", session.frames())
         return text
@@ -403,17 +507,28 @@ class Episode:
             head = {"bench": self.session.bench, **head}
         result = {
             **head,
-            "success": bool(v.get("success")), "progress": v.get("progress"),
-            "step": v.get("step"), "step_limit": v.get("step_limit"), "verdict": v,
-            "end": self.end, "finish": self.finish,
-            "turns": self.turns, "cells": self.cells, "robot_calls": self.robot_calls,
+            "success": bool(v.get("success")),
+            "progress": v.get("progress"),
+            "step": v.get("step"),
+            "step_limit": v.get("step_limit"),
+            "verdict": v,
+            "end": self.end,
+            "finish": self.finish,
+            "turns": self.turns,
+            "cells": self.cells,
+            "robot_calls": self.robot_calls,
             "tokens": self.tokens,
-            "pictures": {"shown": len(self.conv.pictures) if self.conv else 0,
-                         "dropped": self.conv.dropped if self.conv else 0},
-            "seconds": round(time.monotonic() - self.t0, 1), "open_s": self.open_s,
+            "pictures": {
+                "shown": len(self.conv.pictures) if self.conv else 0,
+                "dropped": self.conv.dropped if self.conv else 0,
+            },
+            "seconds": round(time.monotonic() - self.t0, 1),
+            "open_s": self.open_s,
             "gateway_lost_s": round(self._lost_seconds(), 1),
-            "settings": self._settings_record(), "card": self.used,
-            "errors": self.session.errors + self.errors, "rua_harness": __version__,
+            "settings": self._settings_record(),
+            "card": self.used,
+            "errors": self.session.errors + self.errors,
+            "rua_harness": __version__,
             **self.session.report(self.finish),
         }
         try:
@@ -443,5 +558,5 @@ def _clip(text: str) -> str:
     if len(text) <= TOOL_TEXT_MAX:
         return text
     head = text[: TOOL_TEXT_MAX * 5 // 8]
-    tail = text[-TOOL_TEXT_MAX * 3 // 8:]
+    tail = text[-TOOL_TEXT_MAX * 3 // 8 :]
     return f"{head}\n[... {len(text) - len(head) - len(tail)} characters cut ...]\n{tail}"

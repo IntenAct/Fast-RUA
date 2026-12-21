@@ -16,4 +16,6 @@ Move right: at (0.393, -0.129, 0.236) pitch 60 yaw 0 roll 0  ±1 mm 0°  6 steps
 Grip right: closed on something ~4.2 cm wide (holding)  6 steps  [188 steps left]
 Spot (0.399, -0.134, 0.077) from head (220, 160) on the depth picture  (~2.5 mm per pixel)
 ```
-Exceptions available in the session: `NotExecuted` (unreachable/refused motion; nothing moved, rest of cell skipped), `RobotError` (`NotExecuted` is a subclass), and `ValueError` (invalid arguments). Catch them when you have a fallback, or test doubtful poses first with `dry_run=True`.
+`Move.ok` requires the target to be reached without a block or a drop. Inspect `.at`, `.angles`, `.blocked`, `.lag_mm`, `.dropped`, `.notes` and `.steps_left`. A dry run reports reachability without moving.
+
+An uncaught exception skips the rest of the cell. `NotExecuted` means the request was refused before moving. `Blocked` means the arm stalled or fell too far behind its command, an opening left the fingers caught on what they held, or a close was refused after the open fingertips were held up. `Dropped` signals a suspected slip during a carry. These are subclasses of `RobotError`. Bad arguments raise `ValueError`.

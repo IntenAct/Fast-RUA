@@ -1,4 +1,5 @@
 """Local OpenAI-compatible capture gateway forwarding harness episodes to a local Fast-RUA vLLM server."""
+
 import argparse
 import asyncio
 import json
@@ -41,15 +42,15 @@ async def forward_until_disconnect(connection, upstream, body, timeout):
             loop.remove_reader(connection)
 
 
-def main():
+def main(*, temperature=0.0, top_p=1.0):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=48710)
     ap.add_argument("--model", required=True)
     ap.add_argument("--upstream", default="http://127.0.0.1:18080/v1/chat/completions")
     ap.add_argument("--records-dir", type=Path, default=Path("./gateway_records"))
-    ap.add_argument("--temperature", type=float, default=0.0)
-    ap.add_argument("--top-p", type=float, default=1.0)
+    ap.add_argument("--temperature", type=float, default=temperature)
+    ap.add_argument("--top-p", type=float, default=top_p)
     ap.add_argument("--enable-thinking", action="store_true", default=False)
     ap.add_argument("--timeout", type=float, default=600.0)
     ap.add_argument("--cancel-on-disconnect", action="store_true", help="Abort the upstream request on client EOF")
@@ -107,11 +108,14 @@ def main():
                 if args.cancel_on_disconnect:
                     resp = asyncio.run(forward_until_disconnect(self.connection, args.upstream, body, client.timeout))
                     if resp is None:
-                        write_json(folder / "result.json", {
-                            "path": self.path,
-                            "status": "cancelled",
-                            "seconds": round(time.monotonic() - started, 3),
-                        })
+                        write_json(
+                            folder / "result.json",
+                            {
+                                "path": self.path,
+                                "status": "cancelled",
+                                "seconds": round(time.monotonic() - started, 3),
+                            },
+                        )
                         return
                 else:
                     resp = client.post(args.upstream, json=body)
@@ -120,22 +124,28 @@ def main():
                 except Exception:
                     data = {"error": {"message": resp.text[:1000]}}
                 write_json(folder / "response.json", data)
-                write_json(folder / "result.json", {
-                    "path": self.path,
-                    "status": "completed" if resp.status_code == 200 else "provider_error",
-                    "http_status": resp.status_code,
-                    "seconds": round(time.monotonic() - started, 3),
-                    "model": data.get("model") if isinstance(data, dict) else None,
-                    "usage": data.get("usage") if isinstance(data, dict) else None,
-                })
+                write_json(
+                    folder / "result.json",
+                    {
+                        "path": self.path,
+                        "status": "completed" if resp.status_code == 200 else "provider_error",
+                        "http_status": resp.status_code,
+                        "seconds": round(time.monotonic() - started, 3),
+                        "model": data.get("model") if isinstance(data, dict) else None,
+                        "usage": data.get("usage") if isinstance(data, dict) else None,
+                    },
+                )
                 self.reply(resp.status_code, data)
             except Exception as exc:
                 if folder is not None:
-                    write_json(folder / "result.json", {
-                        "status": "failed",
-                        "error": str(exc),
-                        "seconds": round(time.monotonic() - started, 3),
-                    })
+                    write_json(
+                        folder / "result.json",
+                        {
+                            "status": "failed",
+                            "error": str(exc),
+                            "seconds": round(time.monotonic() - started, 3),
+                        },
+                    )
                 self.reply(502, {"error": {"message": str(exc)}})
 
     srv = ThreadingHTTPServer((args.host, args.port), Handler)

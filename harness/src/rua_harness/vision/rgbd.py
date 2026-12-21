@@ -197,11 +197,17 @@ class _Candidate:
 
 
 class DepthScene:
-    def __init__(self, url: str, *, cams: list[str], check_cam: Callable[[str], str], log=None,
-                 client: Sam3Client | None = None, closing_yaw: Callable = closing_yaw_robocasa,
-                 table_z: float | None = None):
+    def __init__(
+        self,
+        url: str,
+        *,
+        cams: list[str],
+        check_cam: Callable[[str], str],
+        log=None,
+        client: Sam3Client | None = None,
+        closing_yaw: Callable = closing_yaw_robocasa,
+    ):
         self.log = log or (lambda event: None)
-        self.table_z = table_z
         self.sam = client or Sam3Client(url)
         try:
             health = self.sam.health()
@@ -222,9 +228,13 @@ class DepthScene:
         self.next_thing = 1
         self._pool = ThreadPoolExecutor(max_workers=len(self.cams), thread_name_prefix="sam3")
 
-    def bind(self, get_views: Callable[..., dict[str, DepthView]],
-             hand: Callable[[], np.ndarray] | None = None, *,
-             hands: dict[str, Callable[[], np.ndarray]] | None = None) -> None:
+    def bind(
+        self,
+        get_views: Callable[..., dict[str, DepthView]],
+        hand: Callable[[], np.ndarray] | None = None,
+        *,
+        hands: dict[str, Callable[[], np.ndarray]] | None = None,
+    ) -> None:
         """``get_views(cams)``: the pictures of the cameras named (a host whose pictures are dear
         renders only those); ``hand()``: the grasp pose now, for a host that says when the fingers
         close on something (``grasped``) and let go (``released``); ``hands``: those of a host with
@@ -252,26 +262,44 @@ class DepthScene:
         t0 = time.monotonic()
         if prompt.get("points"):
             h, w = view.image.shape[:2]
-            prompt["points"] = [(min(max(float(x), 0.0), w - 1.0), min(max(float(y), 0.0), h - 1.0))
-                                for x, y in prompt["points"]]
+            prompt["points"] = [
+                (min(max(float(x), 0.0), w - 1.0), min(max(float(y), 0.0), h - 1.0)) for x, y in prompt["points"]
+            ]
         try:
             found = self.sam.segment(view.image, **prompt)
         except Sam3Unavailable as exc:
             raise Refused(f"the SAM3 service is not answering right now ({exc}); try again in a moment") from None
         except Sam3Error as exc:
             raise Refused(f"SAM3 refused the request: {exc}") from None
-        self.log({"kind": "sam3", "cam": view.cam, "prompt": {k: v for k, v in prompt.items() if v is not None},
-                  "found": len(found), "s": round(time.monotonic() - t0, 3)})
+        self.log(
+            {
+                "kind": "sam3",
+                "cam": view.cam,
+                "prompt": {k: v for k, v in prompt.items() if v is not None},
+                "found": len(found),
+                "s": round(time.monotonic() - t0, 3),
+            }
+        )
         return found
 
     def register(self, view: DepthView, pixels: np.ndarray, label: str, score: float, prompt: dict) -> Mask:
         area = int(np.count_nonzero(pixels))
         ys, xs = np.nonzero(pixels)
         share = float(np.count_nonzero(pixels & view.robot)) / max(area, 1)
-        mask = Mask(id=self.next_mask, cam=view.cam, label=label, score=round(float(score), 3), pixels=pixels,
-                    box=(int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())),
-                    centroid=(round(float(xs.mean()), 1), round(float(ys.mean()), 1)), area=area, seq=view.step,
-                    robot_share=round(share, 3), prompt=prompt, frame_id=view.frame_id)
+        mask = Mask(
+            id=self.next_mask,
+            cam=view.cam,
+            label=label,
+            score=round(float(score), 3),
+            pixels=pixels,
+            box=(int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())),
+            centroid=(round(float(xs.mean()), 1), round(float(ys.mean()), 1)),
+            area=area,
+            seq=view.step,
+            robot_share=round(share, 3),
+            prompt=prompt,
+            frame_id=view.frame_id,
+        )
         self.next_mask += 1
         self.masks[mask.id] = (mask, view)
         while len(self.masks) > KEEP_MASKS:
@@ -327,19 +355,26 @@ class DepthScene:
             first = _Candidate(view, mask.pixels, mask.score)
             first.points = view.points(mask.pixels)
             cands, masks = self._more_views([first], allowed, mask.label)
-            thing = self._from_candidates(cands, mask.label, text=mask.prompt.get("text"),
-                                          masks={view.cam: mask, **masks})
+            thing = self._from_candidates(
+                cands, mask.label, text=mask.prompt.get("text"), masks={view.cam: mask, **masks}
+            )
         elif isinstance(target, (tuple, list)) and len(target) == 2 and isinstance(target[0], str):
             thing = self._by_pixel(self.check_cam(target[0]), target[1], allowed)
         elif isinstance(target, (tuple, list)) and target and all(isinstance(m, Mask) for m in target):
             pairs = [self.known(m) for m in target]
             if len({m.cam for m, _ in pairs}) != len(pairs):
                 raise Refused("measure: give at most one Mask per camera (all of the same object)")
-            thing = self._from_candidates([_Candidate(v, m.pixels, m.score) for m, v in pairs], pairs[0][0].label,
-                                          text=pairs[0][0].prompt.get("text"), masks={v.cam: m for m, v in pairs})
+            thing = self._from_candidates(
+                [_Candidate(v, m.pixels, m.score) for m, v in pairs],
+                pairs[0][0].label,
+                text=pairs[0][0].prompt.get("text"),
+                masks={v.cam: m for m, v in pairs},
+            )
         else:
-            raise Refused("measure: target is words ('red mug'), a Mask, (cam, (x, y)), a list of Masks of one "
-                          "object in different cameras, or a Thing measured before")
+            raise Refused(
+                "measure: target is words ('red mug'), a Mask, (cam, (x, y)), a list of Masks of one "
+                "object in different cameras, or a Thing measured before"
+            )
         if prior is not None and thing.found and prior.thing.center_xyz is not None:
             moved = float(np.linalg.norm(np.asarray(thing.center_xyz) - np.asarray(prior.thing.center_xyz)))
             if moved > MOVED:
@@ -347,9 +382,18 @@ class DepthScene:
         hand = self.hands.get(self.by_hand.get(thing.id, HAND))
         if thing.found and thing.id in self.carried and hand is not None:
             self.carried[thing.id] = np.asarray(hand(), float).copy()  # measured where the hand has it
-        self.log({"kind": "measure", "target": _describe(target), "id": thing.id, "found": thing.found,
-                  "views": thing.views, "center": thing.center_xyz, "size": thing.size,
-                  "s": round(time.monotonic() - t0, 3)})
+        self.log(
+            {
+                "kind": "measure",
+                "target": _describe(target),
+                "id": thing.id,
+                "found": thing.found,
+                "views": thing.views,
+                "center": thing.center_xyz,
+                "size": thing.size,
+                "s": round(time.monotonic() - t0, 3),
+            }
+        )
         return thing
 
     def things(self) -> list[Thing]:
@@ -377,8 +421,11 @@ class DepthScene:
         _, c, length, caught = best
         for thing_id, rec in self.records.items():
             other = self._place(thing_id, rec)
-            if other is None or float(np.linalg.norm(other - c)) > SAME_M \
-                    or not 0.5 * length - 0.02 <= rec.thing.size[0] <= 1.5 * length + 0.02:
+            if (
+                other is None
+                or float(np.linalg.norm(other - c)) > SAME_M
+                or not 0.5 * length - 0.02 <= rec.thing.size[0] <= 1.5 * length + 0.02
+            ):
                 continue
             if thing_id in self.carried and self.by_hand.get(thing_id, HAND) != hand:
                 if thing_id != caught:
@@ -458,8 +505,9 @@ class DepthScene:
                 kept.append(cand)
         return kept[:TEXT_MAX]
 
-    def _by_words(self, text: str, allowed: list[str], *, near: np.ndarray | None = None,
-                  keep_id: int | None = None) -> Thing:
+    def _by_words(
+        self, text: str, allowed: list[str], *, near: np.ndarray | None = None, keep_id: int | None = None
+    ) -> Thing:
         text = (text or "").strip()
         if not text:
             raise Refused("measure: the words name the object, e.g. 'red mug'")
@@ -467,16 +515,24 @@ class DepthScene:
         present = [views[c] for c in allowed if c in views]
         if not present:
             raise Refused("no pictures from those cameras now")
-        jobs = {v.cam: self._pool.submit(self.segment, v, text=text, min_score=CANDIDATE_MIN_SCORE, max_masks=TEXT_MAX)
-                for v in present}
+        jobs = {
+            v.cam: self._pool.submit(self.segment, v, text=text, min_score=CANDIDATE_MIN_SCORE, max_masks=TEXT_MAX)
+            for v in present
+        }
         answers = {cam: job.result() for cam, job in jobs.items()}
         found = {v.cam: self._instances(v, answers[v.cam]) for v in present}
         groups = _group([c for cam in found for c in found[cam]])
         if not groups:
-            return Thing(id=0, label=text, found=False,
-                         why_missing=f"no '{text}' outlined in {', '.join(v.cam for v in present)}",
-                         notes=["the words find by appearance: name how it looks (colour, shape, what it is), or "
-                                "point at it: robot.measure((cam, (x, y)))"])
+            return Thing(
+                id=0,
+                label=text,
+                found=False,
+                why_missing=f"no '{text}' outlined in {', '.join(v.cam for v in present)}",
+                notes=[
+                    "the words find by appearance: name how it looks (colour, shape, what it is), or "
+                    "point at it: robot.measure((cam, (x, y)))"
+                ],
+            )
         if near is not None:
             pick = min(groups, key=lambda g: float(np.linalg.norm(_middle(g) - near)))
         else:
@@ -485,48 +541,36 @@ class DepthScene:
         others = [g for g in groups if g is not pick and max(c.score for c in g) >= OTHER_SCORE]
         notes = []
         if others:
-            listed = "; ".join(f"at ({m[0]:.2f}, {m[1]:.2f}, {m[2]:.2f}) score {max(c.score for c in g):.2f}"
-                               for g in others[:OTHER_MAX] for m in [_middle(g)])
+            listed = "; ".join(
+                f"at ({m[0]:.2f}, {m[1]:.2f}, {m[2]:.2f}) score {max(c.score for c in g):.2f}"
+                for g in others[:OTHER_MAX]
+                for m in [_middle(g)]
+            )
             more = f" and {len(others) - OTHER_MAX} more" if len(others) > OTHER_MAX else ""
             notes.append(f"other '{text}' seen: {listed}{more}")
         return self._from_candidates(pick, text, text=text, masks=masks, notes=notes, keep_id=keep_id)
 
-    def _table_patch(self, points: np.ndarray) -> bool:
-        """Reject broad point-prompted patches near the calibrated table, not small thin objects."""
-        if self.table_z is None or not len(points):
-            return False
-        lo, hi = np.percentile(points, [LOW_Q, HIGH_Q], axis=0)
-        return (max(hi[:2] - lo[:2]) >= 0.20 and min(hi[:2] - lo[:2]) >= 0.10
-                and lo[2] >= self.table_z - 0.015 and hi[2] <= self.table_z + 0.015)
-
-    def _outline_at(self, view: DepthView, px, reference=None) -> _Candidate | None:
+    def _outline_at(self, view: DepthView, px) -> _Candidate | None:
         """The best outline SAM3 gives for a point prompt that covers the pixel itself."""
         h, w = view.depth.shape
         xi, yi = int(round(float(px[0]))), int(round(float(px[1])))
         if not (0 <= xi < w and 0 <= yi < h):
             return None
-        segments = self.segment(view, points=[(float(px[0]), float(px[1]))])
-        for seg in sorted(segments, key=lambda s: -s.score):
+        best = None
+        for seg in self.segment(view, points=[(float(px[0]), float(px[1]))]):
             m = parts(seg.mask)
             area = int(np.count_nonzero(m))
-            if area < MIN_PIXELS or area > MAX_PICTURE_SHARE * m.size or not m[yi, xi]:
+            if area < MIN_PIXELS or area > MAX_PICTURE_SHARE * m.size or not seg.mask[yi, xi]:
                 continue
-            points = view.points(m)
-            if self._table_patch(points):
-                continue
-            candidate = _Candidate(view, m, float(seg.score), points)
-            if reference is not None:
-                center, span = reference
-                # A large background mask must not expand its own matching radius.
-                if not len(points) or candidate.span > 1.5 * span + 0.02:
-                    continue
-                if np.linalg.norm(candidate.middle - center) > max(SAME_M, SAME_SHARE * span):
-                    continue
-            return candidate
-        return None
+            if best is None or seg.score > best.score:
+                best = _Candidate(view, m, float(seg.score))
+        if best is not None:
+            best.points = view.points(best.pixels)
+        return best
 
-    def _more_views(self, cands: list[_Candidate], allowed: list[str], label: str, *,
-                    center: np.ndarray | None = None, prior_span=0.0) -> tuple[list[_Candidate], dict[str, Mask]]:
+    def _more_views(
+        self, cands: list[_Candidate], allowed: list[str], label: str, *, center: np.ndarray | None = None
+    ) -> tuple[list[_Candidate], dict[str, Mask]]:
         """The same object in the other cameras: SAM3 prompted at the pixel where its middle (or
         ``center``) appears there, kept when the outline's points lie around the same place."""
         if center is None:
@@ -535,36 +579,43 @@ class DepthScene:
             center = np.median(np.concatenate([c.points for c in cands if len(c.points)]), axis=0)
         views = self.views(allowed)
         have = {c.view.cam for c in cands}
-        span = max([c.span for c in cands] + [prior_span])
-        reference = (center, span) if self.table_z is not None and span > 0 else None
+        span = max((c.span for c in cands), default=0.0)
         found, masks = list(cands), {}
         todo = [views[c] for c in allowed if c in views and c not in have]
         pixels = {v.cam: v.camera.pixel(center) for v in todo}
-        jobs = {v.cam: self._pool.submit(self._outline_at, v, pixels[v.cam], reference)
-                for v in todo if pixels[v.cam] is not None}
+        jobs = {v.cam: self._pool.submit(self._outline_at, v, pixels[v.cam]) for v in todo if pixels[v.cam] is not None}
         for cam, job in jobs.items():
             cand = job.result()
             if cand is None or cand.middle is None:
                 continue
-            if reference is None and np.linalg.norm(cand.middle - center) > max(SAME_M, SAME_SHARE * max(span, cand.span)):
+            if float(np.linalg.norm(cand.middle - center)) > max(SAME_M, SAME_SHARE * max(span, cand.span)):
                 continue
             found.append(cand)
-            masks[cam] = self.register(cand.view, cand.pixels, label, cand.score,
-                                       {"points": [tuple(round(v, 1) for v in pixels[cam])], "labels": [1]})
+            masks[cam] = self.register(
+                cand.view,
+                cand.pixels,
+                label,
+                cand.score,
+                {"points": [tuple(round(v, 1) for v in pixels[cam])], "labels": [1]},
+            )
         return found, masks
 
-    def _by_place(self, center: np.ndarray, allowed: list[str], label: str, *, keep_id: int | None,
-                  text: str | None = None) -> Thing:
-        prior = self.records.get(keep_id) if self.table_z is not None else None
-        span = float(np.linalg.norm(prior.thing.size)) if prior and prior.thing.size else 0.0
-        cands, masks = self._more_views([], allowed, label, center=center, prior_span=span)
+    def _by_place(
+        self, center: np.ndarray, allowed: list[str], label: str, *, keep_id: int | None, text: str | None = None
+    ) -> Thing:
+        cands, masks = self._more_views([], allowed, label, center=center)
         if not cands:
-            return Thing(id=0, label=label, found=False, why_missing="nothing is outlined where it was (it may have "
-                         "moved): measure it by words or at a pixel")
+            return Thing(
+                id=0,
+                label=label,
+                found=False,
+                why_missing="nothing is outlined where it was (it may have moved): measure it by words or at a pixel",
+            )
         return self._from_candidates(cands, label, text=text, masks=masks, keep_id=keep_id)
 
-    def _by_place_instead(self, missed: Thing, near: np.ndarray, allowed: list[str], target: Thing, text: str,
-                          keep: int | None) -> Thing:
+    def _by_place_instead(
+        self, missed: Thing, near: np.ndarray, allowed: list[str], target: Thing, text: str, keep: int | None
+    ) -> Thing:
         """A Thing the words no longer outline (seen from close by or from above it can look different):
         outlined where it was instead, if what is there has about its size."""
         before = self.records.get(keep) if keep else None
@@ -577,11 +628,16 @@ class DepthScene:
                 self.records[keep] = before
             else:
                 self.records.pop(placed.id, None)
-            missed.notes.append(f"where it was, something {100 * now:.0f} cm across is outlined (it was "
-                                f"{100 * was:.0f} cm): it may have moved")
+            missed.notes.append(
+                f"where it was, something {100 * now:.0f} cm across is outlined (it was "
+                f"{100 * was:.0f} cm): it may have moved"
+            )
             return missed
-        placed.notes.insert(0, f"the words '{text}' outlined nothing now: this is what is outlined where it was "
-                               "measured - check the outline")
+        placed.notes.insert(
+            0,
+            f"the words '{text}' outlined nothing now: this is what is outlined where it was "
+            "measured - check the outline",
+        )
         return placed
 
     def _by_pixel(self, cam: str, xy, allowed: list[str]) -> Thing:
@@ -593,14 +649,23 @@ class DepthScene:
         first = self._outline_at(view, (x, y))
         label = f"at ({x:.0f}, {y:.0f})"
         if first is None:
-            return Thing(id=0, label=label, found=False, why_missing=f"SAM3 outlines no object at ({x:.0f}, {y:.0f}) "
-                         f"in {cam}. Pick an interior pixel or describe its colour and shape.")
+            return Thing(
+                id=0, label=label, found=False, why_missing=f"SAM3 outlines no object at ({x:.0f}, {y:.0f}) in {cam}"
+            )
         mask = self.register(view, first.pixels, label, first.score, {"points": [(x, y)], "labels": [1]})
         cands, masks = self._more_views([first], allowed, label)
         return self._from_candidates(cands, label, masks={cam: mask, **masks})
 
-    def _from_candidates(self, cands: list[_Candidate], label: str, *, text: str | None = None,
-                         masks: dict[str, Mask], notes: list[str] | None = None, keep_id: int | None = None) -> Thing:
+    def _from_candidates(
+        self,
+        cands: list[_Candidate],
+        label: str,
+        *,
+        text: str | None = None,
+        masks: dict[str, Mask],
+        notes: list[str] | None = None,
+        keep_id: int | None = None,
+    ) -> Thing:
         clouds = []
         for c in cands:
             if not len(c.points):
@@ -609,13 +674,16 @@ class DepthScene:
                 clouds.append(c.points)
         notes = list(notes or [])
         if not clouds:
-            return Thing(id=0, label=label, found=False, masks=masks, frame_ids=_frame_ids(masks),
-                         why_missing="the outline has no depth readings off the robot (it may be on the robot or "
-                         "too near the camera)")
+            return Thing(
+                id=0,
+                label=label,
+                found=False,
+                masks=masks,
+                frame_ids=_frame_ids(masks),
+                why_missing="the outline has no depth readings off the robot (it may be on the robot or "
+                "too near the camera)",
+            )
         pts = np.concatenate(clouds)
-        if text is None and self._table_patch(pts):
-            return Thing(id=0, label=label, found=False, masks=masks, frame_ids=_frame_ids(masks),
-                         why_missing="wide outline at table height. Check the mask and pick an interior pixel.")
         thing = self._thing(pts, label, masks, cands, notes, keep_id)
         self.records[thing.id] = _Record(thing, pts, text)
         return thing
@@ -644,34 +712,54 @@ class DepthScene:
         if around is not None and around.flush:
             level, z = around.level, around.z
             if level:
-                said = (f"its depth points lie level with the surface around it (z {z:.3f}): it is flat, or the depth "
-                        "picture sees through it (clear plastic, glass) - then its walls and top are not measured: "
-                        "judge them from the colour pictures")
+                said = (
+                    f"its depth points lie level with the surface around it (z {z:.3f}): it is flat, or the depth "
+                    "picture sees through it (clear plastic, glass) - then its walls and top are not measured: "
+                    "judge them from the colour pictures"
+                )
             else:
-                said = ("its depth points lie on the surface behind it: it is flat on it, or the depth picture sees "
-                        "through it (clear plastic, glass) - then it is not where it is measured: judge it from the "
-                        "colour pictures")
+                said = (
+                    "its depth points lie on the surface behind it: it is flat on it, or the depth picture sees "
+                    "through it (clear plastic, glass) - then it is not where it is measured: judge it from the "
+                    "colour pictures"
+                )
             if warning is None:
                 warning = said
             else:
                 notes.append(said)
-        elif around is not None and around.level and height < THIN_M and \
-                TOP_ONLY_M[0] <= around.above <= TOP_ONLY_M[1]:
-            notes.append(f"only its top shows in depth: the surface around it lies {100.0 * around.above:.1f} cm lower "
-                         f"(z {around.z:.3f}), so it may be that thick (a board, a box seen from above) or stand on "
-                         "something")
+        elif around is not None and around.level and height < THIN_M and TOP_ONLY_M[0] <= around.above <= TOP_ONLY_M[1]:
+            notes.append(
+                f"only its top shows in depth: the surface around it lies {100.0 * around.above:.1f} cm lower "
+                f"(z {around.z:.3f}), so it may be that thick (a board, a box seen from above) or stand on "
+                "something"
+            )
         if len(cands) == 1 and len(self.cams) > 1:
-            notes.append(f"seen by {cands[0].view.cam} only: its far side is hidden, so the centre may lie up to "
-                         "half its depth toward that camera")
+            notes.append(
+                f"seen by {cands[0].view.cam} only: its far side is hidden, so the centre may lie up to "
+                "half its depth toward that camera"
+            )
         thing_id = keep_id or self.next_thing
         if keep_id is None:
             self.next_thing += 1
-        return Thing(id=thing_id, label=label, found=True,
-                     center_xyz=tuple(round(float(v), 4) for v in (centre_xy[0], centre_xy[1], (lo_z + hi_z) / 2.0)),
-                     top=round(float(hi_z), 4), size=(round(length, 4), round(width, 4), round(height, 4)),
-                     grip_yaw=grip_yaw, on=f"z {lo_z:.3f}", on_z=round(float(lo_z), 4), views=sorted(masks),
-                     warning=warning, masks=masks, seq=step, round=is_round, notes=notes, step=step,
-                     frame_ids=_frame_ids(masks))
+        return Thing(
+            id=thing_id,
+            label=label,
+            found=True,
+            center_xyz=tuple(round(float(v), 4) for v in (centre_xy[0], centre_xy[1], (lo_z + hi_z) / 2.0)),
+            top=round(float(hi_z), 4),
+            size=(round(length, 4), round(width, 4), round(height, 4)),
+            grip_yaw=grip_yaw,
+            on=f"z {lo_z:.3f}",
+            on_z=round(float(lo_z), 4),
+            views=sorted(masks),
+            warning=warning,
+            masks=masks,
+            seq=step,
+            round=is_round,
+            notes=notes,
+            step=step,
+            frame_ids=_frame_ids(masks),
+        )
 
     # -- points ------------------------------------------------------------------------------------
     def to_world(self, cam: str, xy, *, z=None, pair=None) -> Spot:
@@ -703,21 +791,40 @@ def spot(views: dict[str, DepthView], cam: str, xy, *, z=None, pair=None, check_
         p, gap, angle = triangulate(o1, d1, o2, d2)
         source = f"two views ({cam} + {cam2})"
         if (p - o1) @ d1 <= 0 or (p - o2) @ d2 <= 0:
-            return Spot(xyz=None, cam=cam, px=(x, y), source=source, gap_mm=round(1000 * gap, 1),
-                        angle_deg=round(angle, 1), warning="the rays meet behind a camera: the two pixels are not "
-                        "the same point")
-        per_px = 1000.0 * max(float(np.linalg.norm(p - o1)) / min(camera.fx, camera.fy),
-                              float(np.linalg.norm(p - o2)) / min(other.fx, other.fy)) \
+            return Spot(
+                xyz=None,
+                cam=cam,
+                px=(x, y),
+                source=source,
+                gap_mm=round(1000 * gap, 1),
+                angle_deg=round(angle, 1),
+                warning="the rays meet behind a camera: the two pixels are not the same point",
+            )
+        per_px = (
+            1000.0
+            * max(
+                float(np.linalg.norm(p - o1)) / min(camera.fx, camera.fy),
+                float(np.linalg.norm(p - o2)) / min(other.fx, other.fy),
+            )
             / max(math.sin(math.radians(angle)), 1e-3)
+        )
         warnings = []
         if gap > PAIR_GAP_M:
-            warnings.append(f"the rays pass {1000 * gap:.0f} mm apart: the two pixels probably do not show the same "
-                            "point")
+            warnings.append(
+                f"the rays pass {1000 * gap:.0f} mm apart: the two pixels probably do not show the same point"
+            )
         if angle < PAIR_MIN_DEG:
             warnings.append(f"the views differ by only {angle:.0f}°: the distance along the rays is uncertain")
-        return Spot(xyz=tuple(round(float(v), 4) for v in p), cam=cam, px=(x, y), source=source,
-                    gap_mm=round(1000 * gap, 1), angle_deg=round(angle, 1), warning="; ".join(warnings) or None,
-                    mm_per_px=round(per_px, 1))
+        return Spot(
+            xyz=tuple(round(float(v), 4) for v in p),
+            cam=cam,
+            px=(x, y),
+            source=source,
+            gap_mm=round(1000 * gap, 1),
+            angle_deg=round(angle, 1),
+            warning="; ".join(warnings) or None,
+            mm_per_px=round(per_px, 1),
+        )
     if z is not None:
         try:
             z = float(z)
@@ -729,25 +836,50 @@ def spot(views: dict[str, DepthView], cam: str, xy, *, z=None, pair=None, check_
         source = f"plane z {z:.3f}"
         t = (z - origin[2]) / d[2] if abs(d[2]) > 1e-6 else -1.0
         if t <= 0:
-            return Spot(xyz=None, cam=cam, px=(x, y), source=source,
-                        warning="the ray does not meet that plane in front of the camera")
+            return Spot(
+                xyz=None,
+                cam=cam,
+                px=(x, y),
+                source=source,
+                warning="the ray does not meet that plane in front of the camera",
+            )
         p = origin + t * d
         elev = math.degrees(math.asin(min(1.0, abs(float(d[2])))))
-        warning = (f"the ray grazes the plane ({elev:.0f}°): small picking errors move the point a lot"
-                   if elev < GRAZING_DEG else None)
+        warning = (
+            f"the ray grazes the plane ({elev:.0f}°): small picking errors move the point a lot"
+            if elev < GRAZING_DEG
+            else None
+        )
         per_px = 1000.0 * float(np.linalg.norm(p - origin)) / min(camera.fx, camera.fy) / max(abs(float(d[2])), 1e-3)
-        return Spot(xyz=tuple(round(float(v), 4) for v in p), cam=cam, px=(x, y), source=source, warning=warning,
-                    mm_per_px=round(per_px, 1))
+        return Spot(
+            xyz=tuple(round(float(v), 4) for v in p),
+            cam=cam,
+            px=(x, y),
+            source=source,
+            warning=warning,
+            mm_per_px=round(per_px, 1),
+        )
     d = view.depth_at((x, y))
     if d is None:
-        return Spot(xyz=None, cam=cam, px=(x, y), source="the depth picture",
-                    warning="no depth reading there (off the picture, too far, or only the robot)")
+        return Spot(
+            xyz=None,
+            cam=cam,
+            px=(x, y),
+            source="the depth picture",
+            warning="no depth reading there (off the picture, too far, or only the robot)",
+        )
     p = view.back_project(np.array([x]), np.array([y]), np.array([d]))[0]
     h, w = view.robot.shape
     xi, yi = min(max(int(round(x)), 0), w - 1), min(max(int(round(y)), 0), h - 1)
     warning = "that pixel shows the robot" if view.robot[yi, xi] else None
-    return Spot(xyz=tuple(round(float(v), 4) for v in p), cam=cam, px=(x, y), source="the depth picture",
-                warning=warning, mm_per_px=round(1000 * d / min(camera.fx, camera.fy), 2))
+    return Spot(
+        xyz=tuple(round(float(v), 4) for v in p),
+        cam=cam,
+        px=(x, y),
+        source="the depth picture",
+        warning=warning,
+        mm_per_px=round(1000 * d / min(camera.fx, camera.fy), 2),
+    )
 
 
 @dataclass

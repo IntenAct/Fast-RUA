@@ -29,7 +29,7 @@ def defaults():
         model_len=int(os.getenv("MAX_MODEL_LEN", "65536")),
         sequences=1,
         images=20,
-        tokens=2048,
+        tokens=8192,
         temperature=0.35,
         top_p=0.9,
         vllm_port=18080,
@@ -148,5 +148,5 @@ def episode_options(c):
         max_turns=c["turns"],
         request_timeout_s=c["timeout"],
         images_max=c["images"],
-        images_low=min(12, c["images"]),
+        images_low=min(14, c["images"]),
     )

@@ -14,6 +14,11 @@ from ..config import GeometryConfig
 from ..joint.trajectory import JointMove
 from ..layout import LAYOUT, selected_arms
 
+# Minimum requested TCP height. Allow a micron of IK rounding only when
+# checking solved geometry, never when validating the requested height.
+MIN_GRASP_HEIGHT_M = 0.001
+IK_ROUNDING_M = 1e-6
+
 URDF = Path(__file__).parents[1] / "description/piper_bimanual_tcp.urdf"
 
 # Local mesh bounds, rounded outward to millimeters. Separate housings on the folded wrist.
@@ -32,6 +37,14 @@ ADJACENT = {(0, 1), (0, 2), (1, 2), (2, 3), (3, 4), (4, 5), (5, 6), (6, 6)}
 
 class CollisionError(ValueError):
     pass
+
+
+class FingerTableError(CollisionError):
+    """Only the specified fingertips conflict with the table clearance."""
+
+    def __init__(self, side):
+        self.side = side
+        super().__init__(f"Insufficient clearance between {side}.fingers and site.table")
 
 
 class ShoulderPitchError(CollisionError):
@@ -79,6 +92,7 @@ class CollisionChecker:
                 + np.array([0.5, -0.5]) * self.margin
             )
         self._contact = None
+        self._grasps = {}
         source = pin.buildModelFromUrdf(str(URDF))
         labels = []
 
@@ -179,20 +193,37 @@ class CollisionChecker:
         finally:
             self._contact = previous
 
+    @contextmanager
+    def grasp_context(self, anchors):
+        """Allow an upright grasp, its lift and the stationary hand during a paired grasp."""
+        previous = self._grasps
+        self._grasps = anchors
+        try:
+            yield
+        finally:
+            self._grasps = previous
+
     def _touches_padding(self, first, second):
-        if not self._contact:
+        if not first.name.endswith(".fingers") or second.name != "site.table":
             return False
-        arm, goal, radius = self._contact
-        if first.name != f"{arm}.fingers" or second.name != "site.table":
-            return False
+        side = first.name.split(".")[0]
         flange = self.data.oMi[first.parentJoint]
         tcp = flange.translation + flange.rotation[:, 2] * self.tcp_z
-        if np.linalg.norm(tcp - goal) > radius:
-            return False
         # Test the uninflated finger envelope against the actual table plane.
         box = flange * first.placement
         half = np.array([0.057, 0.154, self.finger_length - 0.065]) / 2
-        return box.translation[2] - np.abs(box.rotation[2]) @ half >= self.table
+        gap = box.translation[2] - np.abs(box.rotation[2]) @ half - self.table
+        if self._contact:
+            arm, goal, radius = self._contact
+            if side == arm and np.linalg.norm(tcp - goal) <= radius:
+                return gap >= 0
+        # Keep the subdivision displacement bound even for a reduced clearance.
+        # Only a vertical approach at the grasp XY can use this exception.
+        return (
+            flange.rotation[2, 2] < -0.999999
+            and gap >= max(MIN_GRASP_HEIGHT_M - IK_ROUNDING_M, self.margin / 2)
+            and any(np.linalg.norm(tcp[:2] - xy) <= MIN_GRASP_HEIGHT_M for xy in self._grasps.get(side, ()))
+        )
 
     def _hull_distances(self, first, second, *, signed):
         import coal
@@ -256,6 +287,7 @@ class CollisionChecker:
     def _check(self, position, folded=(), *, planning=False):
         q = LAYOUT.vector(position).reshape(2, 7)[:, :6].flatten()
         collision = self.pin.computeCollisions(self.model, self.data, self.boxes, self.box_data, q, False)
+        fingertip = None
         if collision:
             for index, result in enumerate(self.box_data.collisionResults):
                 if result.isCollision():
@@ -264,9 +296,14 @@ class CollisionChecker:
                     if self._touches_padding(first, second):
                         continue
                     if not self._separated(first, second, folded, planning=planning):
+                        if first.name.endswith(".fingers") and second.name == "site.table" and fingertip is None:
+                            fingertip = first.name.split(".")[0]
+                            continue
                         raise CollisionError(f"Insufficient clearance between {first.name} and {second.name}")
         if self.bounds is not None:
             self._check_tcp_bounds()
+        if fingertip is not None:
+            raise FingerTableError(fingertip)
 
     def check_rest_endpoint(self, position, side, folded, *, planning=False):
         """Check the proposed target or measured handoff, never the intervening motion."""

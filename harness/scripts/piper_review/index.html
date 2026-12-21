@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; img-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+    />
+    <title>PiPER 测试复盘 · Fast-RUA</title>
+    <style>
+      /*style.css*/
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="wrap top">
+        <div class="brand">
+          <svg
+            viewBox="0 0 36 36"
+            width="34"
+            height="34"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.4"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          >
+            <rect width="36" height="36" fill="#305de8" stroke="none" rx="10" />
+            <path d="M8 27h14M11 27l2-10m5 10-2-10m-4-5 9-5 3 4-7 5m7-5 3 4-2 4m2-4 3 2" />
+            <circle cx="14" cy="15" r="3.3" />
+          </svg>
+          Fast-RUA <span>PiPER</span>
+        </div>
+        <nav>
+          <button id="single"><i data-icon="video"></i>单次回放</button
+          ><button id="multi"><i data-icon="bars"></i>测试对比</button>
+        </nav>
+        <div class="readonly"><i data-icon="lock"></i>离线只读</div>
+      </div>
+    </header>
+    <main class="wrap">
+      <aside class="panel">
+        <div class="sidebar-title"><strong>测试记录</strong><span id="count"></span><span id="date"></span></div>
+        <div id="filters" class="switch"></div>
+        <div id="runs" aria-label="选择测试"></div>
+      </aside>
+      <section id="workspace"></section>
+    </main>
+    <dialog id="modal">
+      <div class="row">
+        <h2 id="modalTitle"></h2>
+        <button aria-label="关闭" id="close"><i data-icon="close"></i></button>
+      </div>
+      <div id="modalBody"></div>
+    </dialog>
+    <script type="application/json" id="records">
+      /*data*/
+    </script>
+    <script>
+      /*app.js*/
+    </script>
+  </body>
+</html>

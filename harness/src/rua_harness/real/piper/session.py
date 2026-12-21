@@ -3,14 +3,12 @@
 from __future__ import annotations
 
 import copy
-import json
 import time
 from contextlib import ExitStack, closing, contextmanager
 from types import SimpleNamespace
 from uuid import uuid4
 
 from ...kernel.host import CallFailed
-from ...runtime.llm import GatewayError
 from ...runtime.session import Session
 from ...vision.cameras import check_cam
 from ...vision.rgbd import DepthScene
@@ -60,185 +58,12 @@ def enable(hw, planner, stop):
         return ControlLoop(hw, stop_requested=lambda: stop.requested)
 
 
-FINISH_REMINDER = (
-    "\nThe episode is ungraded. If the requested result is now visible, call the separate native finish tool "
-    "with status and summary only. Keep the final pose. Do not repeat completed motions."
-)
-
-RELEASE_CHECK = (
-    "Check the latest pictures against the entire task. If the requested result is visible, "
-    "call finish(status='done', summary=...) now. For placement, the object can protrude above "
-    "the rim. Do not regrasp, adjust the view or return home just to confirm a visible result. "
-    "Only if a required condition is missing or obscured, call continue_task with a specific reason. "
-    "Python is unavailable during this check."
-)
-
-CONTINUE_TASK = {
-    "type": "function",
-    "function": {
-        "name": "continue_task",
-        "description": "Resume on the next turn only if a required part of the task remains unmet or unseen.",
-        "parameters": {
-            "type": "object",
-            "properties": {"reason": {"type": "string", "description": "Which required outcome is missing and why?"}},
-            "required": ["reason"],
-            "additionalProperties": False,
-        },
-    },
-}
-
-
-def compact_diagnostics(messages):
-    """Shorten repeated planner notes in the wire copy only. Keep the latest tool result verbatim."""
-    tools = [i for i, m in enumerate(messages) if m["role"] == "tool"]
-    if len(tools) < 2:
-        return messages
-    latest_has_reminder = messages[tools[-1]]["content"].endswith(FINISH_REMINDER)
-    notes = {}
-    compact = messages.copy()
-    saved = 0
-    for i in tools[:-1]:
-        text = messages[i]["content"]
-        lines = (text.removesuffix(FINISH_REMINDER) if latest_has_reminder else text).split("\n")
-        for j, line in enumerate(lines):
-            if not line.startswith("  note: ") or len(line) < 80:
-                continue
-            if line in notes:
-                lines[j] = f"  note: see #{notes[line]}"
-            else:
-                notes[line] = len(notes) + 1
-                lines[j] = f"  note #{notes[line]}: {line[8:]}"
-        short = "\n".join(lines)
-        if short != text:
-            compact[i] = messages[i] | {"content": short}
-            saved += len(text) - len(short)
-    return compact if saved > 0 else messages
-
-
-def _tool_arguments(fn):
-    try:
-        args = json.loads(fn["arguments"])
-    except (ValueError, TypeError):
-        return {}
-    return args if isinstance(args, dict) else {}
-
-
 class DualArmEpisode(OperatorEpisode):
-    finishing = False
-    _report_attempts = 0
-    _compact_history = False
-    _review_turn = None
-    _resume_after = None
-    _review_errors = 0
-
-    def _ask_model(self, messages):
-        if self._compact_history:
-            return super()._ask_model(compact_diagnostics(messages))
-        try:
-            return super()._ask_model(messages)
-        except GatewayError as exc:
-            if (
-                self.s.script
-                or self.s.api != "openai"
-                or exc.kind != "refused"
-                or exc.status != 400
-                or "maximum context length" not in str(exc).lower()
-            ):
-                raise
-            compact = compact_diagnostics(messages)
-            if compact is messages:
-                raise
-        # Only retry the rejected model request. Never replay a tool call or start a new task.
-        self.stop.check()
-        self._compact_history = True
-        self.rec.event({"kind": "context_compacted", "turn": self.turns + 1})
-        return super()._ask_model(compact)
-
     def _progress_event(self, row):
         if row.get("kind") == "operator_stop" and self.session.enable_uncertain:
             # The terminal handler has no controller yet. Keep its JSON and event in sync.
             row["arm"].update(status="enable_interrupted", confirmed=False)
         super()._progress_event(row)
-
-    def _answer_inner(self, call):
-        # A malformed final report still ends the action phase. Never dispatch
-        # code supplied as a finish argument or let a repair move the robot.
-        fn = call["function"]
-        if self.finish is None and not self.finishing and fn["name"] != "finish":
-            if self._review_turn is not None:
-                return self._review_answer(fn)
-            if self._resume_after is not None and self.turns == self._resume_after:
-                return "Not run. Wait for the next reply before using Python."
-        if fn["name"] == "finish" and self.finish is None:
-            self.finishing = True
-            self.tools = [tool for tool in self.tools if tool["function"]["name"] == "finish"]
-            args = _tool_arguments(fn)
-            valid = self.tools[0]["function"]["parameters"]["properties"]["status"]["enum"]
-            if (
-                set(args) != {"status", "summary"}
-                or args["status"] not in valid
-                or not isinstance(args["summary"], str)
-                or not args["summary"].strip()
-            ):
-                return self._report_error()
-        elif self.finishing and self.finish is None:
-            return self._report_error()
-        return super()._answer_inner(call)
-
-    def _review_answer(self, fn):
-        # Do not accept a decision bundled with the release, before the fresh pictures.
-        if self.turns == self._review_turn:
-            return RELEASE_CHECK
-        if fn["name"] == "continue_task":
-            args = _tool_arguments(fn)
-            if set(args) == {"reason"} and isinstance(args["reason"], str) and args["reason"].strip():
-                self.rec.event({"kind": "release_continue", "turn": self.turns, "reason": args["reason"]})
-                self.tools = self.session.tools()
-                self._review_turn = None
-                self._resume_after = self.turns
-                return "Python is available next turn. Address only the missing requirement."
-        self._review_errors += 1
-        if self._review_errors > 2:
-            raise ValueError("Invalid release check after two corrections. No further actions were executed.")
-        return RELEASE_CHECK
-
-    def _report_error(self):
-        self._report_attempts += 1
-        if self._report_attempts > 2:
-            raise ValueError("Invalid finish report after two corrections. No further actions were executed.")
-        return (
-            "Motion ended. The finish tool has no code parameter. Call the native finish tool "
-            'with only two string arguments: {"status": "done", "summary": "<what you verified>"} '
-            "(or status stuck, keep_partial, or no_budget if incomplete)."
-        )
-
-    def _cell(self, code):
-        host = self.session.host
-        host.preview_reminder = ""
-        answer = super()._cell(code)
-        if self.s.script:
-            return answer
-        # A cell may assign a preview to a variable without printing the result.
-        if host.preview_reminder and host.preview_reminder not in answer:
-            answer += "\n" + host.preview_reminder
-        if host.released_arms and not self.session.over:
-            # Let the current cell complete its retreat, then take a fresh view
-            # even when the model only requested pictures before opening.
-            arms = sorted(host.released_arms)
-            host.released_arms.clear()
-            self.stop.check()
-            host.look("all", tile=True, note="after release, check the task result")
-            self._review_turn = self.turns
-            self._review_errors = 0
-            self.tools = [t for t in self.tools if t["function"]["name"] == "finish"] + [CONTINUE_TASK]
-            self.rec.event({"kind": "release_check", "turn": self.turns, "step": self.session.step, "arms": arms})
-            task = self.session.instruction
-            return answer + f"\nPossible release by {', '.join(arms)}. Task: {task!r}. " + RELEASE_CHECK
-        if not self.session.step:
-            return answer
-        # The SFT policy also saw auto-graded simulators. A fresh tool turn does
-        # not imply that the last movement failed or needs to be repeated.
-        return answer + FINISH_REMINDER
 
     def _setup(self):
         super()._setup()
@@ -350,7 +175,6 @@ class DualArmSession(Session):
                 check_cam=check_cam,
                 log=rec.event,
                 closing_yaw=closing_yaw,
-                table_z=self.config.geometry.table_z,
             )
             self.resources.callback(scene.close)
         self.perception = scene is not None
@@ -383,8 +207,6 @@ class DualArmSession(Session):
             self.rec.event({"kind": "piper_stop", **result, "max_cycle_s": self.controller.max_cycle_s})
             if not result["confirmed"]:
                 self.errors.append(f"piper stop unconfirmed: {result}")
-        if self.host and (reason := self.host.motion_stats["stop_reason"]):
-            self.errors.append(f"Motion stalled: {reason}")
         return self.verdict
 
     def prompt_variant(self):
@@ -444,14 +266,12 @@ class DualArmSession(Session):
         ]
         widths = {a: self.config.arms[a].gripper_max_m for a in LAYOUT.arms}
         text = (
-            f"# Task card\n\n{self.instruction!r}\n\n"
+            f"# Task card\n\n{self.host.task()}\n\n"
             f"AgileX piper, {mode}. World +X forward, +Y left, +Z up. Left and right bases in metres are {bases}. Table z = {g.table_z:.5f} m.\n"
             f"TCP offset {g.tcp_z_offset_m:g} m. Maximum jaw widths (m) {widths}.\n"
             f"World TCP bounds in metres (X, Y, Z) {g.workspace_bounds_m}. "
             f"TCP speed limit {self.config.control.default_speed_m_s:g} m/s.\n"
-            f"Available cameras {list(self.config.cameras)}. Start poses for robot.home()\n{self.host.task()}\n"
-            "End with a native finish call, e.g. " + '{"status":"done","summary":"what was verified"}. '
-            "Finishing keeps the arm and jaw targets. There is no automatic grader.\n"
+            f"Available cameras {list(self.config.cameras)}.\n"
         )
         if errors := self.config.calibration_blockers():
             text += "Only use RGB images for uncalibrated cameras. " + ", ".join(errors) + "\n"
@@ -475,8 +295,6 @@ class DualArmSession(Session):
             return {}
 
     def over_text(self):
-        if self.host and self.host.motion_stats["stop_reason"]:
-            return f"piper stopped at step {self.step}. {self.host.motion_stats['stop_reason']}"
         return f"piper ended at step {self.step}. Task success is ungraded."
 
     def report(self, finish):
@@ -496,11 +314,8 @@ class DualArmSession(Session):
     def tools(self):
         tools = copy.deepcopy(super().tools())
         finish = next(t["function"] for t in tools if t["function"]["name"] == "finish")
-        finish["description"] = "End the episode with two string arguments, status and summary. Use done when verified."
-        finish["parameters"]["additionalProperties"] = False
-        status = finish["parameters"]["properties"]["status"]
-        status["enum"].insert(0, "done")
-        status["description"] = "Use done for a verified result, otherwise say why you stopped."
+        finish["parameters"]["properties"]["status"]["enum"].append("done")
+        finish["description"] = "End the session and report observed results; no automatic physical success judge."
         return tools
 
     def nudge_text(self):
@@ -510,8 +325,4 @@ class DualArmSession(Session):
         return "Episode ended. Your report was recorded."
 
     def timing_note(self):
-        return (
-            f"one action step is {self.config.control.step_s:g} s. The robot stays live while you think. "
-            "After verifying completion, end immediately with a separate native finish tool call. "
-            "Never put finish inside Python or return home unless requested."
-        )
+        return f"one action step is {self.config.control.step_s:g} s. The robot stays live while you think."

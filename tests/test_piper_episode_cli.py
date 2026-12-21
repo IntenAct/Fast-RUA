@@ -17,7 +17,7 @@ import numpy as np
 import pytest
 
 from rua_harness.benches.armhost import ARM_CALLS
-from rua_harness.kernel.host import CallFailed, Stop
+from rua_harness.kernel.host import CallFailed
 from rua_harness.real.piper import __main__ as cli
 from rua_harness.real.piper import session as piper_session
 from rua_harness.real.piper.calibration import Board, save_verification
@@ -32,7 +32,7 @@ from rua_harness.real.piper.motion.planner import Planner
 from rua_harness.real.piper.proxy import Robot
 from rua_harness.real.piper.session import DualArmEpisode, DualArmSession
 from rua_harness.robot.proxy import Robot as DualArmRobot
-from rua_harness.robot.results import Thing
+from rua_harness.robot.results import Thing, ThingList
 from rua_harness.runtime.card import system_prompt
 from rua_harness.runtime.llm import Gateway, GatewayError, Reply
 
@@ -53,6 +53,18 @@ def test_public_contract_and_prompt_variants():
     session.perception = True
     assert "robot.find" in system_prompt("piper", session.prompt_variant())
     assert "done" in session.tools()[1]["function"]["parameters"]["properties"]["status"]["enum"]
+
+
+@pytest.mark.parametrize("api, stream", [("openai", False), ("anthropic", True)])
+def test_cli_stream_preset_respects_gateway(api, stream, monkeypatch, tmp_path):
+    episode = Mock()
+    episode.return_value.end = "finish"
+    episode.return_value.errors = []
+    monkeypatch.setattr(cli, "DualArmEpisode", episode)
+    monkeypatch.setenv("RUA_HARNESS_API", api)
+    monkeypatch.delenv("RUA_HARNESS_STREAM", raising=False)
+    assert cli.main(["--mock", "--task", "test", "--results", str(tmp_path)]) == 0
+    assert episode.call_args.args[1].stream is stream
 
 
 def test_default_check_never_opens_hardware_without_a_site(tmp_path, monkeypatch, capsys):
@@ -147,7 +159,7 @@ def test_offline_workspace_and_mock_never_reserve_device_locks(monkeypatch, caps
     assert cli.main(["--workspace-check", "--robot-config", str(SIM)]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["home"] == "ok" and result["left_lift"]["path"] == "line"
-    assert "refused" in result["right_lower"]
+    assert result["right_lower"]["path"] == "line"
 
 
 @pytest.fixture
@@ -192,7 +204,6 @@ def test_grip_measured_width_and_home_preserves_aperture(host):
     host.home()
     assert host.state().left.gripper == 0.8 and host.state().left.goal == 0
     assert host.gripper("left", "open").holding is False
-    assert host.released_arms == {"left"}
 
 
 def test_stuck_fully_open_is_unknown_not_a_grasp(host):
@@ -204,20 +215,19 @@ def test_stuck_fully_open_is_unknown_not_a_grasp(host):
     assert any("jam" in note for note in result.notes)
 
 
-def test_possible_thin_grasp_is_unknown_in_grip_and_status(host):
+def test_thin_grasp_has_native_closed_reading_in_grip_and_status(host):
     host.step_limit = 100
     host.controller.hw.obstruction["left"] = 0.009
     grip = host.gripper("left", "close")
-    assert grip.holding is None and grip.width_m == pytest.approx(0.0009)
-    assert "possible_thin_object" in str(grip) and "jam" not in str(grip)
+    assert grip.holding is False and grip.width_m == pytest.approx(0.0009)
+    assert "closed fully" in str(grip) and "something thin" in str(grip)
     left = host.state().left
-    assert left.holding is None and not left.holding_known
-    assert "holding=None" in str(left) and "holding=None" in str(grip)
+    assert left.holding is False and left.holding_known
+    assert "closed fully (empty, or something thin)" in str(left)
     assert host.motion_stats["unconfirmed_grasps"] == 1
     assert host.goto("left", (0.32, 0.10, 0.14), pitch=70, yaw=0, path="swing", dry_run=True).ok
     assert host.gripper("left", "open").holding is False
     assert host.state().left.holding is False
-    assert host.released_arms == {"left"}
 
 
 def test_unconfirmed_close_records_feedback_without_restricting_motion(host):
@@ -229,53 +239,51 @@ def test_unconfirmed_close_records_feedback_without_restricting_motion(host):
     move = host.dispatch("goto", ("left",), target)
     assert move.ok and move.moved and move.path == "swing"
     assert host.state().left.goal == 0
-    host.gripper("left", "open")
-    assert not host.released_arms
+    assert host.gripper("left", "open").holding is False
 
 
-def test_low_object_preview_distinguishes_reachable_hover_from_grasp(host):
-    # Recorded open hover and first paper measurement from the 20:12 run.
-    q = (-1.08289, 2.043414, -1.560115, 0.862402, 1.125563, -1.698188, 1.0)
-    right = host.states["right"]
-    host.controller = SimpleNamespace(
-        snapshot=lambda: ({"left": SimpleNamespace(position=q), "right": right}, (*q, *right.position))
-    )
-    host.read_state()
-    paper = Thing(
-        1,
-        "paper",
-        True,
-        center_xyz=(0.3488, -0.007, -0.0068),
-        top=0.0005,
-        size=(0.0646, 0.0485, 0.0145),
-        on_z=-0.014,
-        grip_yaw=14,
-        step=0,
-    )
+def test_measure_returns_scene_result_without_planning(host, monkeypatch):
     host.scene = Mock()
+    host.scene.things.return_value = []
+    paper = Thing(1, "paper", True, (0.3488, -0.007, -0.0068), 0.0005, (0.0646, 0.0485, 0.0145), on_z=-0.014, step=0)
     host.scene.measure.return_value = paper
     host.scene.things.return_value = [paper]
-    measured = str(host.measure("paper"))
-    assert "top Z=0.0005 m, table Z=-0.0100 m" in measured
-    assert "dry_run=True" in measured
-    assert not paper.notes
-    args = dict(arm="left", xyz=(0.349, -0.007, 0.045), pitch=60, yaw=14, dry_run=True)
-    move = host.goto(**args)
-    assert move.ok and not move.moved and move.target[2] == 0.045
-    assert "above measured top" in str(move) and "pitch=90" in str(move)
-    assert "-0.0025" in host.preview_reminder
-    descent = host.goto(
-        "left", (0.349, -0.007, -0.0025), pitch=90, yaw=14, roll=0, path="line", gentle=True, dry_run=True
-    )
-    assert descent.ok and host.config.geometry.table_z < descent.at[2] < paper.top
-    assert "Hover only" not in str(descent)
-    paper.warning = "unreliable surface depth"
-    uncertain = str(host.goto(**args))
-    assert "Depth uncertain" in uncertain and "robot.goto" not in uncertain
-    paper.step = -1
-    assert "dry_run=True" not in str(host.measure("paper"))
-    assert "Hover only" not in str(host.goto(**args))
-    assert host.step == 0
+    plan = Mock(side_effect=AssertionError("measurement started a motion plan"))
+    monkeypatch.setattr(host.planner, "plan_goto", plan)
+    assert host.measure("paper") is paper and not paper.notes
+    assert isinstance(host.things(), ThingList) and host.things() == [paper]
+    plan.assert_not_called()
+
+
+def test_measured_obstacle_on_the_way_is_advisory(host):
+    target = (0.32, 0.1, 0.14)
+    options = dict(pitch=70, yaw=0, path="swing", dry_run=True)
+    original = host.goto("left", target, **options)
+    assert original.ok
+    host.scene = Mock()
+    obstacle = Thing(7, "box", True, (0.27, 0.21, 0.2), 0.4, (0.14, 0.12, 0.4), on_z=0, grip_yaw=0, step=0)
+    host.scene.things.return_value = [obstacle]
+    preview = host.goto("left", target, **options)
+    assert preview.ok and preview.at == original.at and preview.steps == original.steps
+    assert "Thing#7" in str(preview)
+    assert host.step == 0 and not any(host.controller.hw.writes.values())
+
+
+def test_shared_reading_and_argument_contract(host):
+    assert isinstance(host.things(), ThingList)
+    assert host.state().left.holding is False
+    assert host.state().left.at == tuple(round(float(x), 4) for x in host.pose("left")[:3, 3])
+    assert host.task().start["left"][0] == tuple(round(float(x), 3) for x in host.pose("left")[:3, 3])
+    px = host.to_pixel((0.32123, 0.04567, 0.03))
+    assert px == tuple(round(x, 1) for x in px)
+    for pair in ((), 1, ("left",)):
+        with pytest.raises(CallFailed) as exc:
+            host.dispatch("to_world", ("head", (160, 120)), {"pair": pair})
+        assert exc.value.kind == "ValueError"
+    with pytest.raises(CallFailed) as exc:
+        host.dispatch("gripper", ("left", "foo"), {})
+    assert exc.value.kind == "ValueError"
+    assert host.dispatch("wait", ("1",), {}).steps == 1
 
 
 def test_rejected_preview_is_not_executed_or_counted_as_an_attempt(host, monkeypatch):
@@ -286,98 +294,58 @@ def test_rejected_preview_is_not_executed_or_counted_as_an_attempt(host, monkeyp
     preview = host.dispatch("goto", args, dict(options, dry_run=True))
     assert not preview.ok and "J5 upper limit" in preview.notes[0]
     assert any("pitch=70" in hint for hint in preview.alternatives)
-    with pytest.raises(CallFailed, match="Already rejected in preview") as exc:
+    with pytest.raises(CallFailed, match="J5 upper limit") as exc:
         host.dispatch("goto", args, options)
     assert all(hint in exc.value.text for hint in preview.alternatives)
-    assert plan.call_count == 1
+    assert plan.call_count == 2
     assert host.dispatch("goto", args, dict(options, pitch=70, dry_run=True)).ok
     assert host.motion_stats["unreachable_previews"] == host.motion_stats["refused"] == 1
     assert not any(host.controller.hw.writes.values())
 
 
-def test_repeated_preview_batches_warn_without_moving_or_stopping(host, monkeypatch):
-    host.step_limit = 100
-    plan = Mock(wraps=host.planner.plan_goto)
-    monkeypatch.setattr(host.planner, "plan_goto", plan)
-    for count in range(1, 7):
-        for pitch in (90, 85):
-            result = host.goto("left", (0.32, 0.1, 0.14), pitch=pitch, yaw=0, path="swing", dry_run=True)
-            assert not result.ok and result.alternatives
-            if count >= 2:
-                assert f"Same failed preview {count} times" in str(result)
-            if count >= 5:
-                assert "stuck" in str(result)
-    assert plan.call_count == 2
-    assert not host.over and host.motion_stats["refused"] == 0
-    assert host.step == 0 and not any(host.controller.hw.writes.values())
-    host.goto("left", by=(0, 0, 0.02), path="line")
-    result = host.goto("left", (0.32, 0.1, 0.14), pitch=90, yaw=0, path="swing", dry_run=True)
-    assert plan.call_count == 4 and "Same failed preview" not in str(result)
-
-
-def test_unprinted_preview_feedback_reaches_model_once(host, context_episode, monkeypatch):
-    episode = context_episode
-    episode.session = SimpleNamespace(host=host, step=0)
-
-    def cell(self, code):
-        move = host.arc("left", [0, 0.309, 0], 180, dry_run=True)
-        return str(move) if code == "print" else "(no output)"
-
-    monkeypatch.setattr(piper_session.OperatorEpisode, "_cell", cell)
-    assert "arc waypoint only" in episode._cell("assign")
-    assert "Same failed preview 2 times" in episode._cell("assign")
-    assert episode._cell("print").count("Same failed preview 3 times") == 1
-
-
-@pytest.mark.parametrize("angles", [[60, 60, 60], [60, 75, 60, 75, 60], [30, 40, 50, 60, 70, 80]])
-def test_stalled_motions_stop_even_with_observations_and_previews(host, angles):
+def test_repeated_refusals_and_previews_are_recoverable(host):
     args = ("right", (0.33, -0.019, -0.1))
-    for pitch in angles[:-1]:
-        with pytest.raises(CallFailed):
+    for pitch in [60, 60, 60, 75, 50, 30]:
+        with pytest.raises(CallFailed) as exc:
             host.dispatch("goto", args, {"pitch": pitch})
-        host.dispatch("state", (), {})
-        assert not host.dispatch("goto", args, {"pitch": pitch, "dry_run": True}).ok
-    with pytest.raises(Stop, match="without progress"):
-        host.dispatch("goto", args, {"pitch": angles[-1]})
-    with pytest.raises(Stop):
-        host.dispatch("gripper", ("right", "open"), {})
-    assert host.over and host.step == 0 and not any(host.controller.hw.writes.values())
-    assert host.motion_stats["refused"] == len(angles)
+        assert exc.value.kind == "NotExecuted"
+        preview = host.dispatch("goto", args, {"pitch": pitch, "dry_run": True})
+        assert not preview.ok and "Same failed preview" not in str(preview)
+    assert not host.over and host.step == 0 and not any(host.controller.hw.writes.values())
+    assert host.motion_stats["refused"] == host.motion_stats["unreachable_previews"] == 6
+    assert host.dispatch("wait", (1,), {}).steps == 1
 
 
-def test_stalled_script_records_diagnostics_and_stops_kernel(tmp_path):
+def test_kernel_can_catch_repeated_not_executed_and_recover(tmp_path):
     script = tmp_path / "repeated.py"
     script.write_text(
         "for _ in range(10):\n"
-        '    try: robot.goto("right", (0.389, -0.167, 0.260), pitch=60, yaw=0)\n'
+        '    try: robot.goto("right", (0.33, -0.019, -0.1))\n'
         "    except NotExecuted: pass\n"
-        'robot.gripper("left", "close")\n'
+        "robot.wait(1)\n"
     )
     out = subprocess.run(command(script, tmp_path), capture_output=True, text=True, env=environment(), timeout=20)
     result = json.loads(next(tmp_path.glob("piper-*/result.json")).read_text())
-    assert out.returncode != 0 and result["step"] == 0
-    assert result["motion_diagnostics"]["refused"] == 3
-    assert "without progress" in result["motion_diagnostics"]["stop_reason"]
-    assert result["errors"] and result["robot_calls"] == {"goto": 3}
+    assert out.returncode == 0 and result["step"] == 1
+    assert result["motion_diagnostics"]["refused"] == 10
+    assert not result["errors"] and result["robot_calls"] == {"goto": 10, "wait": 1}
 
 
-def test_release_check_requires_decision_before_another_cell(tmp_path, monkeypatch):
+def test_release_preserves_native_tools_outputs_and_explicit_pictures(tmp_path, monkeypatch):
     session = DualArmSession(load_config(mock=True), "put both objects into the box")
     episode = DualArmEpisode(session, cli.EpisodeSettings(api_key_file=""), tmp_path)
     place = ("python", {"code": "robot.gripper('right','close')\nrobot.gripper('right','open')"})
-    extra_move = ("python", {"code": "robot.home()"})
+    assign = ("python", {"code": "preview = robot.arc('left', [0, 0.309, 0], 180, dry_run=True)"})
     decisions = [
-        [place, extra_move],
-        [extra_move],
-        [("continue_task", {"reason": "The second object is still outside."}), extra_move],
-        [place],
-        [("finish", {"status": "done", "summary": "Both objects are inside."}), extra_move],
+        [place, assign],
+        [("python", {"code": "print(preview)\nrobot.look('head', grid=True)"})],
+        [("finish", {"status": "done", "summary": "Checked."}), ("python", {"code": "robot.home()"})],
     ]
     seen = []
 
     def ask(self, messages, tools, **kwargs):
         session.controller.hw.obstruction["right"] = 0.57
-        seen.append(([t["function"]["name"] for t in tools], messages[-1]))
+        seen.append(([t["function"]["name"] for t in tools], messages.copy()))
         calls = [{"function": {"name": name, "arguments": args}} for name, args in decisions[len(seen) - 1]]
         return Reply("", calls, "tool_calls", {})
 
@@ -385,25 +353,21 @@ def test_release_check_requires_decision_before_another_cell(tmp_path, monkeypat
     episode.run()
     result = json.loads((episode.rec.dir / "result.json").read_text())
     assert result["end"] == "finish" and result["finish"]["status"] == "done" and not result["errors"]
-    assert result["success"] is None and result["robot_calls"] == {"gripper": 4}
-    assert result["cells"] == 2
-    for i in (0, 3):
-        assert seen[i][0] == ["python", "finish"]
-    for i in (1, 2, 4):
-        assert seen[i][0] == ["finish", "continue_task"]
-    for i in (1, 4):
-        message = seen[i][1]
-        assert message["role"] == "user" and message["content"][-1]["type"] == "image_url"
-        assert "after release" in message["content"][-2]["text"]
-    events = [json.loads(line) for line in (episode.rec.dir / "events.jsonl").read_text().splitlines()]
-    assert [e["kind"] for e in events if e["kind"].startswith("release_")] == [
-        "release_check",
-        "release_continue",
-        "release_check",
-    ]
+    assert result["success"] is None and result["robot_calls"] == {"gripper": 2, "arc": 1, "look": 1}
+    assert result["cells"] == 3
+    assert all(tools == ["python", "finish"] for tools, _ in seen)
+    assert json.dumps(seen[0][1]).count(session.instruction) == 1
+    after_release, preview = seen[1][1][-2:]
+    assert after_release["role"] == preview["role"] == "tool"
+    assert "finish" not in after_release["content"] and "Grip right" in after_release["content"]
+    assert preview["content"].splitlines()[0] == "(no output)" and "reachable" not in preview["content"]
+    printed, picture = seen[2][1][-2:]
+    assert "NOT reachable" in printed["content"]
+    assert picture["role"] == "user" and picture["content"][-1]["type"] == "image_url"
+    assert "head (grid)" in picture["content"][-2]["text"]
 
 
-def test_bad_finish_never_executes_code_and_only_accepts_a_corrected_report():
+def test_finish_uses_native_argument_handling_and_stops_following_calls():
     episode = object.__new__(DualArmEpisode)
     episode.finish = None
     episode.session = DualArmSession(load_config(mock=True), "report")
@@ -413,26 +377,216 @@ def test_bad_finish_never_executes_code_and_only_accepts_a_corrected_report():
     def submit(name, values):
         return episode._answer_inner({"function": {"name": name, "arguments": json.dumps(values)}})
 
-    assert "Motion ended" in submit("finish", {"code": "robot.home()"})
-    assert "Motion ended" in submit("python", {"code": "robot.home()"})
-    assert [tool["function"]["name"] for tool in episode.tools] == ["finish"]
-    assert not episode.finish
-    submit("finish", {"status": "done", "summary": "Verified."})
-    assert episode.finish == {"status": "done", "summary": "Verified."}
-
-
-def test_release_check_cannot_resume_with_empty_reason_or_code(context_episode):
-    episode = context_episode
-    episode.finish = None
-    episode._review_turn = episode.turns - 1
-    episode._cell = Mock(side_effect=AssertionError("motion during review"))
-    for args in ({"reason": " "}, {"reason": "second object", "code": "robot.home()"}):
-        fn = {"name": "continue_task", "arguments": json.dumps(args)}
-        assert episode._answer_inner({"function": fn}) == piper_session.RELEASE_CHECK
-    with pytest.raises(ValueError, match="Invalid release check"):
-        episode._answer_inner({"function": {"name": "python", "arguments": '{"code":"robot.home()"}'}})
-    episode._cell.assert_not_called()
+    assert "Could not read" in submit("finish", [])
     assert episode.finish is None
+    submit("finish", {"code": "robot.home()"})
+    assert episode.finish == {"status": "", "summary": ""}
+    assert "Not run" in submit("python", {"code": "robot.home()"})
+    assert [tool["function"]["name"] for tool in episode.tools] == ["python", "finish"]
+
+
+def test_combined_open_releases_at_start_and_repeated_close_keeps_tracking(host):
+    host.step_limit = 100
+    host.scene = Mock()
+    host.scene.things.return_value = []
+    host.controller.hw.obstruction["left"] = 0.4
+    assert host.gripper("left", " closed ").holding
+    assert host.gripper("left", "shut").holding
+    host.scene.grasped.assert_called_once()
+    start = host.pose("left")
+    move = host.dispatch("goto", ("left",), {"by": (0, 0, 0.04), "grip": "OPENED"})
+    assert move.ok and not move.dropped and move.at[2] > start[2, 3] + 0.03
+    host.scene.released.assert_called_once()
+    np.testing.assert_allclose(host.scene.released.call_args.args[0], start)
+    assert host.scene.released.call_args.kwargs == {"hand": "left"}
+
+
+@pytest.mark.parametrize("contact", [False, True])
+def test_slip_during_lift_obeys_contact_and_stops_only_the_motion(host, contact):
+    host.step_limit = 100
+    host.controller.hw.obstruction["left"] = 0.4
+    assert host.gripper("left", "close").holding
+    host.controller.hw.obstruction.clear()
+    args = {"by": (0, 0, 0.04), "contact": contact}
+    if contact:
+        move = host.dispatch("goto", ("left",), args)
+        assert move.reached and move.dropped and not move.ok and not move.halt
+    else:
+        host.scene = Mock()
+        host.scene.things.return_value = []
+        start = host.step
+        planned = host.goto("left", **args, dry_run=True)
+        with pytest.raises(CallFailed, match="rest of the motion") as exc:
+            host.dispatch("goto", ("left",), args)
+        assert exc.value.kind == "Dropped" and start < host.step < start + planned.steps
+        host.scene.released.assert_called_once()
+    assert host.state().left.holding is False
+    assert not host.over and host.controller.status == "HOLD"
+    assert host.dispatch("wait", (1,), {}).steps == 1
+
+
+def test_final_descent_reports_slip_without_aborting_touchdown(host, monkeypatch):
+    host.step_limit = 100
+    host.goto("left", by=(0, 0, 0.04))
+    hw = host.controller.hw
+    hw.obstruction["left"] = 0.4
+    assert host.gripper("left", "close").holding
+    write = hw.write
+    end_z = host.pose("left")[2, 3] - 0.04
+
+    def touchdown(targets, sides, states):
+        if host.planner.kin.fk_rua_pose("left", targets["left"])[2, 3] < end_z + 0.01:
+            hw.obstruction.clear()
+        write(targets, sides, states)
+
+    monkeypatch.setattr(hw, "write", touchdown)
+    move = host.dispatch("goto", ("left",), {"by": (0, 0, -0.04)})
+    assert move.reached and move.dropped and not move.ok and not move.halt and not move.skipped
+
+
+@pytest.mark.parametrize("lag", [8, 10, 15])
+def test_open_descent_held_up_warns_and_refuses_once_above_threshold(host, monkeypatch, lag):
+    host.step_limit = 100
+    host.goto("left", by=(0, 0, 0.04))
+    pose = host.pose
+    execute = host.controller.execute
+
+    def shifted(arm):
+        result = pose(arm)
+        result[2, 3] += lag / 1000
+        return result
+
+    def run(*args, **kwargs):
+        report = execute(*args, **kwargs)
+        monkeypatch.setattr(host, "pose", shifted)
+        return report
+
+    monkeypatch.setattr(host.controller, "execute", run)
+    move = host.dispatch("goto", ("left",), {"by": (0, 0, -0.04)})
+    assert move.blocked and not move.halt and move.lag_mm == pytest.approx(lag)
+    step = host.step
+    if lag > 10:
+        with pytest.raises(CallFailed, match="NOT closed") as exc:
+            host.dispatch("gripper", ("left", "close"), {})
+        assert exc.value.kind == "Blocked" and host.step == step and host.state().left.gripper == 1
+    host.controller.hw.obstruction["left"] = 0.4
+    grip = host.dispatch("gripper", ("left", "close"), {})
+    assert grip.holding and f"{lag} mm short" in str(grip)
+    assert host.short["left"] is None
+
+
+@pytest.mark.parametrize("grip", [None, "close"])
+def test_stall_brakes_before_endpoint_and_does_not_cancel_episode(host, monkeypatch, grip):
+    host.step_limit = 100
+    loop = host.controller
+    write = loop.hw.write
+    start = loop.hw.positions["left"]
+    args = dict(by=(0, 0, 0.03), grip=grip)
+    planned = host.goto("left", dry_run=True, **args).steps
+
+    def stalled(targets, sides, states):
+        write(targets, sides, states)
+        loop.hw.positions["left"] = (*start[:6], loop.hw.positions["left"][-1])
+
+    monkeypatch.setattr(loop.hw, "write", stalled)
+    move = host.goto("left", **args)
+    assert move.skipped > 0 and move.blocked and move.halt == "Blocked" and not move.ok
+    assert move.steps == 4 and move.steps + move.skipped == planned
+    assert move.lag_mm > 15 and loop.status == "HOLD" and not host.over
+    assert host.target[:6] == start[:6]
+    assert host.dispatch("wait", (1,), {}).steps == 1
+
+
+@pytest.mark.parametrize("contact", [False, True])
+def test_static_joint_resistance_rebases_hold_and_allows_recovery(host, monkeypatch, contact):
+    host.step_limit = 100
+    hw = host.controller.hw
+    write = hw.write
+    target = host.pose("left")
+    target[2, 3] += 0.04
+    stop = host.planner.plan_goto("left", host.target, target).goal[2] + 0.03
+
+    def obstructed(targets, sides, states):
+        write(targets, sides, states)
+        q = list(hw.positions["left"])
+        q[2] = max(stop, q[2])
+        hw.positions["left"] = tuple(q)
+
+    monkeypatch.setattr(hw, "write", obstructed)
+    move = host.dispatch("goto", ("left",), dict(by=(0, 0, 0.04), contact=contact))
+    assert move.blocked and not move.halt and 10 < move.lag_mm < 20
+    assert not host.over and host.controller.status == "HOLD"
+    assert host.target[:6] == hw.positions["left"][:6]
+    monkeypatch.setattr(hw, "write", write)
+    assert host.goto("left", by=(0, 0, 0.01)).ok
+
+
+@pytest.mark.parametrize("combined,contact", [(False, False), (True, False), (True, True)])
+def test_jammed_release_is_recoverable(host, monkeypatch, combined, contact):
+    host.step_limit = 100
+    hw = host.controller.hw
+    hw.obstruction["left"] = 0.4
+    assert host.gripper("left", "close").holding
+    hw.obstruction.clear()
+    write = hw.write
+
+    def jam(targets, sides, states):
+        write(targets, sides, states)
+        hw.positions["left"] = (*hw.positions["left"][:6], 0.4)
+
+    monkeypatch.setattr(hw, "write", jam)
+    if combined:
+        args = ("goto", ("left",), dict(by=(0, 0, 0.02), grip="open", contact=contact))
+    else:
+        args = ("gripper", ("left", "open"), {})
+    if contact:
+        result = host.dispatch(*args)
+        assert not result.halt and "opened only" in str(result)
+    else:
+        with pytest.raises(CallFailed, match="opened only") as exc:
+            host.dispatch(*args)
+        assert exc.value.kind == "Blocked"
+    assert not host.over and host.target[6] == 0.4
+    monkeypatch.setattr(hw, "write", write)
+    assert host.gripper("left", "open").opening == 1
+
+
+def test_homing_reports_lost_grip(host):
+    host.step_limit = 100
+    host.goto("left", by=(0, 0, 0.02))
+    host.controller.hw.obstruction["left"] = 0.4
+    assert host.gripper("left", "close").holding
+    host.controller.hw.obstruction.clear()
+    result = host.dispatch("home", ("left",), {})
+    assert result.dropped and not result.ok and "left" in result.notes[0]
+
+
+@pytest.mark.parametrize("lag_mm,contact", [(4, False), (7, False), (26, False), (26, True)])
+def test_dispatch_measures_lag_from_command_and_halts_on_large_lag(host, monkeypatch, lag_mm, contact):
+    host.step_limit = 100
+    pose = host.pose
+    execute = host.controller.execute
+
+    def shifted(arm):
+        result = pose(arm)
+        result[0, 3] -= lag_mm / 1000
+        return result
+
+    def run(*args, **kwargs):
+        report = execute(*args, **kwargs)
+        monkeypatch.setattr(host, "pose", shifted)
+        return report
+
+    monkeypatch.setattr(host.controller, "execute", run)
+    args = {"by": (0, 0, 0.02), "contact": contact}
+    if lag_mm > 25 and not contact:
+        with pytest.raises(CallFailed, match="BLOCKED") as exc:
+            host.dispatch("goto", ("left",), args)
+        assert exc.value.kind == "Blocked" and not host.over
+    else:
+        move = host.dispatch("goto", ("left",), args)
+        assert move.lag_mm == pytest.approx(lag_mm)
+        assert move.blocked == (lag_mm > 5) and move.ok == (lag_mm <= 5)
 
 
 def command(script, folder):
@@ -584,17 +738,22 @@ def test_local_serving_presets_share_ports_and_model(tmp_path):
     assert "--served-model-name piper-fixture" in vllm and "--port 12345" in vllm
     assert "--max-model-len 65536" in vllm and "--enforce-eager" in vllm
     assert "--tensor-parallel-size 1" in vllm and "--speculative-config" not in vllm
-    assert '"temperature":0.35' in vllm and '"top_p":0.9' in vllm
+    assert '"temperature":0.35' in vllm and '"top_p":0.9' in vllm and '"max_new_tokens":8192' in vllm
     env["MAX_MODEL_LEN"] = "16384"
     assert "--max-model-len 16384" in serve("vllm", str(tmp_path))
     gateway = serve("gateway")
     assert "--model piper-fixture" in gateway and "--port 12346" in gateway
     assert "--temperature 0.35" in gateway and "--top-p 0.9" in gateway
+    assert "serving/piper_gateway.py" in gateway
+    env.update(TEMPERATURE="0.6", TOP_P="0.88", PIPER_ENFORCE_EAGER="0", piper_enforce_eager="1")
+    assert "--temperature 0.6" in serve("gateway") and '"top_p":0.88' in serve("vllm", str(tmp_path))
+    assert "--enforce-eager" not in serve("vllm", str(tmp_path))
     assert "http://127.0.0.1:12345/v1/chat/completions" in gateway
 
 
 def test_lost_resistance_updates_depth_scene_without_new_grip_command(host):
     host.scene = Mock()
+    host.scene.things.return_value = []
     host.holding["left"] = True
     # A closed jaw no longer stopped on the item that the scene was following.
     q = (0.0,) * 7
@@ -656,8 +815,15 @@ def test_finger_flip_updates_asked_angles_for_followup_move(host):
     flipped = host.goto("left", (0.34, 0.309, 0.06), pitch=90, yaw=180)
     assert flipped.ok and any("flip" in note for note in flipped.notes)
     assert flipped.angles[1] == pytest.approx(0.0, abs=1.0)
-    assert flipped.target_angles[1] == pytest.approx(0.0, abs=1.0)
+    assert flipped.target_angles[1] == 180
     assert host.asked["left"][1] == pytest.approx(0.0, abs=1.0)
+    host.controller.hw.obstruction["left"] = 0.4
+    assert host.gripper("left", "closed").holding
+    carry = host.goto("left", by=(0, 0, 0.01), yaw=180, dry_run=True)
+    assert carry.ok and carry.target_angles[1] == pytest.approx(0, abs=1)
+    assert "Kept the fingers" in str(carry)
+    turn = host.goto("left", by=(0, 0, 0.01), yaw=180, roll=0, dry_run=True)
+    assert turn.target_angles[1] == 180
     # Changing only pitch (below flip threshold) must keep the flipped yaw instead of spinning 180 deg.
     followup = host.goto("left", by=(0, 0, 0.02), pitch=80)
     assert followup.ok and followup.angles[0] == pytest.approx(80.0, abs=1.0)
@@ -685,14 +851,13 @@ def test_prompts_and_proxy_are_backend_agnostic_and_match_signatures():
     for variant in (None, "no_sam3"):
         text = system_prompt("piper", variant)
         assert "<tool_call>" not in text
+        assert "continue_task" not in text
+        assert "Blocked" in text and "Dropped" in text
         assert "robot.look(cams='head', *" in text
         assert "robot.to_world(cam, xy, *" in text
         assert "pitch 90" in text and "J5" in text
     assert "robot.measure(target, *" in system_prompt("piper", None)
     assert "robot.measure" not in system_prompt("piper", "no_sam3")
-    episode = object.__new__(DualArmEpisode)
-    episode._report_attempts = 0
-    assert "<tool_call>" not in episode._report_error()
     for name in PUBLIC:
         doc = getattr(Robot, name).__doc__ or ""
         assert "0.765" not in doc and "robot's right" not in doc
@@ -720,74 +885,58 @@ def test_launcher_gpu_plan_handles_single_and_multi_gpu(tmp_path, gpu_list, expe
     assert out == f"0 {expected_sam3} {expected_util}"
 
 
-@pytest.fixture
-def context_episode():
-    episode = object.__new__(DualArmEpisode)
-    episode.s = cli.EpisodeSettings(api="openai")
-    episode.gateway = Mock()
-    episode.deadline = time.monotonic() + 60
-    episode.tools = [{"type": "function"}]
-    episode.turns = 20
-    episode.rec = Mock()
-    episode.stop = piper_session.TerminalStop()
-    return episode
+def test_context_overflow_uses_native_gateway_error(tmp_path, monkeypatch):
+    session = DualArmSession(load_config(mock=True), "observe")
+    episode = DualArmEpisode(session, cli.EpisodeSettings(api_key_file=""), tmp_path)
+    error = GatewayError("maximum context length", "refused", 400)
+    ask = Mock(side_effect=error)
+    monkeypatch.setattr(Gateway, "ask", ask)
+    episode.run()
+    ask.assert_called_once()
+    assert episode.end == "gateway_error" and episode.errors == [str(error)]
 
 
-def diagnostic_messages():
-    messages = [{"role": "system", "content": "policy"}, {"role": "user", "content": "task"}]
-    for i in range(3):
-        messages.append({"role": "assistant", "tool_calls": [{"id": str(i)}]})
-        text = f"Move right (dry run): NOT reachable target {i}\n  note: " + "IK failed. " * 10
-        messages.append({"role": "tool", "tool_call_id": str(i), "content": text + piper_session.FINISH_REMINDER})
-    messages.append({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "frame"}}]})
-    return messages
+def test_contact_does_not_mask_hard_tracking_fault(host, monkeypatch):
+    from rua_harness.kernel.host import Stop
+
+    host.step_limit = 100
+    hw = host.controller.hw
+    start = hw.positions["left"]
+    write = hw.write
+
+    def frozen(targets, sides, states):
+        write(targets, sides, states)
+        hw.positions["left"] = start
+
+    monkeypatch.setattr(hw, "write", frozen)
+    with pytest.raises(Stop, match="tracking error"):
+        host.dispatch("goto", ("left",), dict(by=(0, 0, 0.04), contact=True))
+    assert host.ended and host.controller.status == "FAULT"
 
 
-def test_context_retry_preserves_actions_latest_feedback_and_records(context_episode):
-    episode = context_episode
-    messages = diagnostic_messages()
-    error = GatewayError("This model's maximum context length is 16384 tokens", "refused", 400)
-    episode.gateway.ask.side_effect = [error, "reply", error]
-    assert episode._ask_model(messages) == "reply"
-    first, second = episode.gateway.ask.call_args_list
-    assert first.args[0] == diagnostic_messages() == messages
-    compact = second.args[0]
-    assert compact[:2] == messages[:2] and compact[-3:] == messages[-3:]
-    assert compact[2::2] == messages[2::2]
-    assert "IK failed" in compact[3]["content"] and "see #1" in compact[5]["content"]
-    assert "NOT reachable target 1" in compact[5]["content"]
-    assert compact[5]["tool_call_id"] == "1"
-    assert piper_session.FINISH_REMINDER not in compact[3]["content"]
-    assert first.args[1] == second.args[1] == episode.tools
-    assert first.kwargs["deadline"] == second.kwargs["deadline"] == episode.deadline
-    episode.rec.event.assert_called_once_with({"kind": "context_compacted", "turn": 21})
-    assert episode.turns == 20
-    with pytest.raises(GatewayError):
-        episode._ask_model(messages)
-    assert episode.gateway.ask.call_count == 3 and episode.gateway.ask.call_args.args[0] == compact
+def test_stall_uses_action_cadence_and_ignores_transient_lag(host):
+    from rua_harness.real.piper.motion.feedback import MotionWatch
+
+    watch = MotionWatch(host, "left")
+    target = host.pose("left")
+    target[2, 3] += 0.03
+    plan = host.planner.plan_goto("left", host.target, target)
+    for tick in range(1, 40):
+        elapsed = tick * 0.02
+        q = plan.at_time(elapsed)[0]
+        assert not watch(q, host.states, elapsed)
+        assert len(watch.stall.travel) == tick // 10
+    # Feedback catches up before the next action.
+    q = plan.at_time(0.8)[0]
+    assert not watch(q, {"left": SimpleNamespace(position=q[:7])}, 0.8)
+    assert len(watch.stall.travel) == 4
 
 
-@pytest.mark.parametrize(
-    "problem, status, length",
-    [
-        ("bad model", 400, 8),
-        ("maximum context length", 400, 4),
-        ("maximum context length", 500, 8),
-    ],
-)
-def test_context_does_not_retry_unrelated_or_unchanged_request(context_episode, problem, status, length):
-    episode = context_episode
-    episode.gateway.ask.side_effect = GatewayError(problem, "refused", status)
-    with pytest.raises(GatewayError):
-        episode._ask_model(diagnostic_messages()[:length])
-    episode.gateway.ask.assert_called_once()
-    episode.rec.event.assert_not_called()
-
-
-def test_context_retry_respects_operator_stop(context_episode):
-    episode = context_episode
-    episode.gateway.ask.side_effect = GatewayError("maximum context length", "refused", 400)
-    episode.stop.request("stop")
-    with pytest.raises(piper_session.OperatorStop):
-        episode._ask_model(diagnostic_messages())
-    episode.gateway.ask.assert_called_once()
+def test_preview_accepts_near_miss_but_motion_reports_requested_error(host):
+    host.step_limit = 100
+    preview = host.goto("left", by=(0, 0, -0.03), dry_run=True)
+    assert preview.ok and "closest reachable pose" in str(preview)
+    result = host.goto("left", by=(0, 0, -0.03))
+    assert result.moved and not result.reached and not result.blocked
+    assert 5 < result.err_deg <= 8 and result.err_mm <= 20
+    np.testing.assert_allclose(result.target, preview.target, atol=0.0001)

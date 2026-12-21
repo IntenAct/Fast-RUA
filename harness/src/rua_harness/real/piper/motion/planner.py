@@ -7,7 +7,7 @@ can move independently because PEAR checks the full finger travel envelope.
 from __future__ import annotations
 
 import math
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from itertools import product
 
@@ -16,11 +16,12 @@ from scipy.interpolate import BSpline
 
 from ....benches.pose import angles_of, rotation_of
 from ....geometry import angle_between, exp_so3, homogeneous, slerp
+from ....motion.driver import CLEAR_RAISE_M, NEAR_MISS_DEG, NEAR_MISS_M
 from ..config import MotionLimits
 from ..frames import finger_flip
 from ..joint.trajectory import JointMove
 from ..layout import LAYOUT, selected_arms
-from .collision import CollisionChecker
+from .collision import IK_ROUNDING_M, MIN_GRASP_HEIGHT_M, CollisionChecker, FingerTableError
 from .kinematics import Kinematics
 
 
@@ -94,6 +95,7 @@ class MotionPlan:
     grip_path: TimedPath | None = None
     grip_arm: str | None = None
     wait_s: float = 0.0
+    raise_m: float = 0.0
 
     @property
     def duration_s(self):
@@ -199,7 +201,7 @@ class Planner:
         for y in dict.fromkeys((0, yaw - 15, yaw + 15)):
             if y != yaw:
                 yield "same position", xyz, (pitch, y, roll)
-        # Contact permission is tied to the measured position.
+        # Keep deliberate contact suggestions at the requested location.
         if contact:
             return
         for dz in (0.03, -0.03):
@@ -215,7 +217,7 @@ class Planner:
         for label, xyz, angles in self._ik_candidates(before, target, contact):
             # Validate the exact numbers returned to the caller, including rounded waypoints.
             xyz = xyz.round(6)
-            if xyz[2] < self.config.geometry.table_z:
+            if xyz[2] < self.config.geometry.table_z + MIN_GRASP_HEIGHT_M:
                 continue
             pose = homogeneous(rotation_of(*angles), xyz)
             if np.allclose(pose, before, atol=1e-6) or np.allclose(pose, target, atol=1e-6):
@@ -322,6 +324,7 @@ class Planner:
         allow_flip=False,
         measured_opening=None,
         suggest=True,
+        adjust=True,
     ):
         start = tuple(LAYOUT.vector(q_current))
         target = np.asarray(target_pose, float).copy()
@@ -329,22 +332,67 @@ class Planner:
             raise ValueError("Expected a finite TCP transform")
         if path not in ("line", "swing", "auto"):
             raise ValueError("path must be line, swing or auto")
-        if target[2, 3] < self.config.geometry.table_z:
-            raise ValueError("Requested TCP below the table")
+        if target[2, 3] < self.config.geometry.table_z + MIN_GRASP_HEIGHT_M:
+            raise ValueError("Requested TCP must be at least 1 mm above the table")
 
-        def checked(pose, flip=False):
-            result = self.kin.solve_ik(arm, start[arm_slice(arm)], pose, allow_finger_flip=flip)
-            if not result.ok:
-                raise IKFailure(f"{arm} IK: {result.reason}")
-            return self._checked_goto(arm, start, pose, result, path, grip, gentle, contact, measured_opening)
+        def checked(pose, flip=False, *, near=False):
+            seed = np.asarray(start[arm_slice(arm)])
+            results = self.kin.ik_candidates(arm, seed, pose, allow_finger_flip=flip)
+            failures = []
+            for result in results:
+                if not result.ok and not (
+                    near
+                    and result.pos_err_m <= NEAR_MISS_M
+                    and result.ori_err_rad <= math.radians(NEAR_MISS_DEG)
+                    and max(abs(result.q[3::2] - seed[3::2])) <= self.kin.MAX_WRIST_CHANGE_RAD
+                ):
+                    continue
+                try:
+                    return self._checked_goto(arm, start, pose, result, path, grip, gentle, contact, measured_opening)
+                except ValueError as error:
+                    failures.append(error)
+            if failures:
+                raise failures[0]
+            raise IKFailure(f"{arm} IK: {results[0].reason}")
 
         try:
-            return checked(target, allow_flip)
+            return checked(target, allow_flip, near=adjust)
+        except FingerTableError as exc:
+            if not adjust or exc.side != arm:
+                raise
+            for mm in range(1, round(1000 * CLEAR_RAISE_M) + 1):
+                higher = target.copy()
+                higher[2, 3] += mm / 1000
+                try:
+                    plan = checked(higher, allow_flip, near=adjust)
+                except ValueError:
+                    continue
+                note = f"Raised z to {higher[2, 3]:.3f}, {mm} mm higher for fingertip clearance."
+                return replace(plan, notes=(note, *plan.notes), raise_m=mm / 1000)
+            raise
         except IKFailure as exc:
             if not suggest:
                 raise
             hints = self._ik_hints(arm, start, target, contact, checked)
             raise IKFailure(exc.reason, hints) from None
+
+    @contextmanager
+    def goto_context(self, arm, start, target, contact):
+        # A previous 1 mm grasp can still be down while its peer moves or it lifts.
+        anchors = {side: [] for side in LAYOUT.arms}
+        for side in LAYOUT.arms:
+            poses = [self.pose(side, start)]
+            if side == arm:
+                poses.append(target)
+            for pose in poses:
+                point = self.kin.frames.world_to_station_point(pose[:3, 3])
+                if point[2] <= self.checker.table + self.checker.margin + IK_ROUNDING_M:
+                    anchors[side].append(point[:2])
+        scope = nullcontext()
+        if contact:
+            scope = self.checker.contact_context(arm, self.kin.frames.world_to_station_point(target[:3, 3]))
+        with self.checker.grasp_context(anchors), scope:
+            yield
 
     def _checked_goto(self, arm, start, target, result, path, grip, gentle, contact, measured_opening):
         notes = []
@@ -352,11 +400,22 @@ class Planner:
             target = target.copy()
             target[:3, :3] = finger_flip(target[:3, :3])
             notes.append("Used the symmetric 180° finger flip.")
-        scope = nullcontext()
+        requested = target
+        if not result.ok:
+            target = self.kin.fk_rua_pose(arm, result.q)
+            if target[2, 3] < self.config.geometry.table_z + MIN_GRASP_HEIGHT_M - IK_ROUNDING_M:
+                raise IKFailure("Closest reachable grasp point is too low")
+            notes.append(
+                f"Exact pose out of reach, going to the closest reachable pose "
+                f"({1000 * result.pos_err_m:.0f} mm, {math.degrees(result.ori_err_rad):.0f}° off)."
+            )
         if contact:
-            scope = self.checker.contact_context(arm, self.kin.frames.world_to_station_point(target[:3, 3]))
             notes.append("Only finger clearance above the table within 6 cm of the goal may be reduced.")
-        with scope:
+        with self.goto_context(arm, start, target, contact):
+            # Only a fingertip/table conflict at the endpoint permits a raise.
+            endpoint = list(start)
+            endpoint[arm_slice(arm)] = result.q
+            self.checker.check(endpoint)
             kinds = ("line", "swing") if path == "auto" else (path,)
             failures = []
             failure_type = ValueError
@@ -371,6 +430,16 @@ class Planner:
             else:
                 raise failure_type(" / ".join(failures))
         goal = tuple(curve.at_time(curve.duration)[0])
+        actual = self.pose(arm, goal)
+        if (
+            not result.ok
+            and max(abs(np.subtract(goal[arm_slice(arm)], start[arm_slice(arm)])[3::2])) > self.kin.MAX_WRIST_CHANGE_RAD
+        ):
+            raise IKFailure("Closest path exceeds the J4/J6 step limit")
+        if np.linalg.norm(actual[:3, 3] - requested[:3, 3]) > NEAR_MISS_M or angle_between(
+            actual[:3, :3], requested[:3, :3]
+        ) > math.radians(NEAR_MISS_DEG):
+            raise IKFailure("Checked path ends outside the near-miss limits")
         plan = MotionPlan(start, goal, (curve,), kind, self.control.step_s, tuple(notes + extra), result.flipped)
         return plan if grip is None else self.with_grip(plan, arm, grip, measured_opening)
 
@@ -415,7 +484,7 @@ class Planner:
                     if lift:
                         pose = self.pose(arm, q)
                         pose[2, 3] += lift
-                        part = self.plan_goto(arm, q, pose, path="line", suggest=False)
+                        part = self.plan_goto(arm, q, pose, path="line", suggest=False, adjust=False)
                         paths.extend(part.paths)
                         q = part.goal
                         notes.append(f"Raised {arm} by {100 * lift:.0f} cm before home.")

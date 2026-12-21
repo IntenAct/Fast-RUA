@@ -175,14 +175,14 @@ def test_cancel_brakes_instead_of_finishing_plan(setup):
 @pytest.mark.parametrize(
     "width_m, force_n, expected",
     [
-        (0.0009, -0.309, "possible_thin_object"),
-        (0.0005, 0.2, "possible_thin_object"),
+        (0.0009, -0.309, "closed_without_confirmed_object"),
+        (0.0005, 0.2, "closed_without_confirmed_object"),
         (0.0001, 0.061, "closed_without_confirmed_object"),
         (0.0001, -0.309, "closed_without_confirmed_object"),
         (0.0009, 0.061, "closed_without_confirmed_object"),
     ],
 )
-def test_closed_gripper_distinguishes_possible_thin_object(setup, width_m, force_n, expected):
+def test_closed_gripper_uses_same_result_for_thin_and_empty(setup, width_m, force_n, expected):
     _, hw, loop = setup
     opening = width_m / hw.config.arms["left"].gripper_max_m
     state = SimpleNamespace(position=(opening,), effort=(force_n,))

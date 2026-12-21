@@ -19,4 +19,6 @@ Thing#1 'red carton'  center (0.399, -0.134, 0.077)  top 0.127  size 0.055×0.04
 Mask#1 head 'red carton' score 0.91  centroid (220, 160)  box (203, 137)-(236, 185)  840 px
 Spot (0.399, -0.134, 0.077) from head (220, 160) on the depth picture  (~2.5 mm per pixel)
 ```
-Exceptions available in the session: `NotExecuted` (unreachable/refused motion; nothing moved, rest of cell skipped), `NotFound` (missing measurement), `RobotError` (`NotExecuted` is a subclass), and `ValueError` (invalid arguments). Catch them when you have a fallback, or test doubtful poses first with `dry_run=True`.
+`Move.ok` requires the target to be reached without a block or a drop. Inspect `.at`, `.angles`, `.blocked`, `.lag_mm`, `.dropped`, `.notes` and `.steps_left`. A dry run reports reachability without moving.
+
+An uncaught exception skips the rest of the cell. `NotExecuted` means the request was refused before moving. `Blocked` means the arm stalled or fell too far behind its command, an opening left the fingers caught on what they held, or a close was refused after the open fingertips were held up. `Dropped` signals a suspected slip during a carry. These are subclasses of `RobotError`. Bad arguments raise `ValueError`. Using a missing measurement's position raises `NotFound`.

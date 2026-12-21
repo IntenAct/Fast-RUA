@@ -5,8 +5,8 @@ the task card reports base positions, table height and workspace bounds.  Pixels
 (column, row) from the top-left corner of each 320x240 image.
 
 Refused/unreachable motions raise ``NotExecuted`` (nothing moves); bad arguments raise
-``ValueError``; missing measurements raise ``NotFound``.  Tracking or hardware faults end the
-episode safely instead of raising ``Blocked`` or ``Dropped``.
+``ValueError``; missing measurements raise ``NotFound``.  A stall or suspected slip may interrupt the cell
+with ``Blocked`` or ``Dropped``. Tracking or hardware faults end the episode.
 """
 
 from ...robot.proxy import Blocked, Dropped, NotExecuted, RobotError  # noqa: F401
@@ -35,9 +35,9 @@ class Robot(DualArmRobot):
         Omitted angles keep the last aim (including the new yaw after a symmetric 180-degree flip).
         line interpolates the tool; swing follows a joint path; auto tries a line first and allows
         limited deviation (3 cm, 1 cm dip) on a swing. A dry run checks the entire motion and
-        spends no steps. grip starts with the arm. contact only reduces finger clearance near the
-        goal above the hard table plane. gentle slows the arm. Check the returned Move and inspect
-        the result visually.
+        spends no steps. grip starts with the arm. contact reduces finger clearance near the goal
+        and suppresses Blocked and Dropped for that move. The hard table plane still applies.
+        gentle slows the arm. Check the returned Move and inspect the result visually.
         """
         return self._call(
             "goto",

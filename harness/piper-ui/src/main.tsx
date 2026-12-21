@@ -24,7 +24,7 @@ import {
 } from 'lucide-react';
 import {api, authorize, names, titles, duration} from './protocol';
 import type {Robot, Settings, State, Run} from './protocol';
-import {Services, SettingsPage, HistoryPage, Conversation, status, InferenceToggle} from './Panels';
+import {Services, SettingsPage, HistoryPage, Conversation, status, InferenceToggle, ModelSelect} from './Panels';
 import Viewer from './Viewer';
 import './style.css';
 
@@ -521,27 +521,32 @@ function App() {
                 </div>
                 {changed && <small className="warn">服务参数已修改，重启后生效</small>}
                 <div className="row">
-                  <select
-                    aria-label="模型选择"
-                    disabled={busy}
-                    value={c.mode}
-                    onChange={(e) => send('config', {config: {...c, mode: e.target.value}})}
-                  >
-                    <option value="local">本地 · {c.model}</option>
-                    <option value="remote" disabled={!c.remote}>
-                      远端 · {c.remote_model}
-                    </option>
-                  </select>
+                  <ModelSelect
+                    config={c}
+                    models={settings.models}
+                    disabled={busy || state.working}
+                    onChange={(config) => send('config', {config})}
+                  />
                   <label className="row">
                     <input
                       type="checkbox"
-                      disabled={busy}
+                      disabled={busy || state.working}
                       checked={c.sam3}
                       onChange={(e) => send('config', {config: {...c, sam3: e.target.checked}})}
                     />{' '}
                     SAM3
                   </label>
                 </div>
+                {changed && !state.working && (
+                  <button
+                    className="primary"
+                    disabled={busy}
+                    onClick={() => send('service', {name: 'all', action: 'restart'})}
+                  >
+                    <RotateCcw />
+                    重启推理服务并应用配置
+                  </button>
+                )}
                 <InferenceToggle {...common} disabled={busy} />
                 {(c.mode === 'remote' || c.remote_sam3) && (
                   <button disabled={busy} onClick={() => send('check')}>

@@ -68,12 +68,16 @@ class Move:
         elif not self.moved:
             lines = [f"Move {self.arm}: NOT executed — target {goal}"]
         elif self.reached and not self.blocked:
-            lines = [f"Move {self.arm}: at {pose}  ±{self.err_mm:.0f} mm {self.err_deg:.0f}°  "
-                     f"{self.steps} steps ({self.path}){left}"]
+            lines = [
+                f"Move {self.arm}: at {pose}  ±{self.err_mm:.0f} mm {self.err_deg:.0f}°  "
+                f"{self.steps} steps ({self.path}){left}"
+            ]
         else:
             what = "BLOCKED" if self.blocked else "short of target"
-            lines = [f"Move {self.arm}: {what} — at {pose}, {self.err_mm:.0f} mm / {self.err_deg:.0f}° "
-                     f"from {goal}  {self.steps} steps{left}"]
+            lines = [
+                f"Move {self.arm}: {what} — at {pose}, {self.err_mm:.0f} mm / {self.err_deg:.0f}° "
+                f"from {goal}  {self.steps} steps{left}"
+            ]
         lines += [f"  note: {n}" for n in self.notes]
         if self.alternatives:
             lines.append("  reachable instead: " + "; ".join(self.alternatives))
@@ -103,8 +107,6 @@ class Grip:
         elif self.goal <= 0.05:
             if self.holding:
                 state = f"closed on something ~{100 * self.width_m:.1f} cm wide (holding)"
-            elif self.holding is None and self.opening < 0.95:
-                state = f"holding=None (uncertain, gap {1000 * self.width_m:.1f} mm)"
             elif self.holding is None:
                 state = f"the fingers did not close (still ~{100 * self.width_m:.1f} cm apart)"
             else:
@@ -164,8 +166,10 @@ class Mask:
         x0, y0, x1, y1 = self.box
         cx, cy = self.centroid
         warn = f"  ⚠ {100 * self.robot_share:.0f}% on the robot" if self.robot_share > 0.2 else ""
-        return (f"Mask#{self.id} {self.cam} '{self.label}' score {self.score:.2f}  centroid ({cx:.0f}, {cy:.0f})  "
-                f"box ({x0}, {y0})-({x1}, {y1})  {self.area} px{warn}")
+        return (
+            f"Mask#{self.id} {self.cam} '{self.label}' score {self.score:.2f}  centroid ({cx:.0f}, {cy:.0f})  "
+            f"box ({x0}, {y0})-({x1}, {y1})  {self.area} px{warn}"
+        )
 
     __str__ = __repr__
 
@@ -258,14 +262,19 @@ class Thing:
         if self.warning:
             head += f"  ⚠ {self.warning}"
         size = "×".join(f"{v:.3f}" for v in self.size) if self.size else "?"
-        on = self.on if self.on_z is None or self.on == "table" or self.on.startswith(("something", "z ")) \
+        on = (
+            self.on
+            if self.on_z is None or self.on == "table" or self.on.startswith(("something", "z "))
             else f"{self.on} (z {self.on_z:.3f})"
+        )
         shape = " round" if self.round else ""
         yaw = "any" if self.grip_yaw is None else f"{self.grip_yaw:.0f}°"
         err = f" ±{self.err_mm:.0f}mm" if self.err_mm is not None else ""
-        lines = [f"{head}  center {_xyz(self.center_xyz)}  top {self.top:.3f}  size {size}{shape}  "
-                 f"grip_yaw {yaw}  on {on}  {len(self.views)} view{'s' if len(self.views) != 1 else ''}"
-                 f" ({', '.join(self.views)}){err}"]
+        lines = [
+            f"{head}  center {_xyz(self.center_xyz)}  top {self.top:.3f}  size {size}{shape}  "
+            f"grip_yaw {yaw}  on {on}  {len(self.views)} view{'s' if len(self.views) != 1 else ''}"
+            f" ({', '.join(self.views)}){err}"
+        ]
         lines += [f"  note: {n}" for n in self.notes]
         return "\n".join(lines)
 
@@ -308,7 +317,9 @@ class Spot:
             extra = f"  rays {self.gap_mm:.1f} mm apart, {self.angle_deg:.0f}° between them"
         if self.mm_per_px is not None:
             extra += f"  (~{self.mm_per_px:.1f} mm per pixel)"
-        lines = [f"Spot {_xyz(self.xyz)} from {self.cam} ({self.px[0]:.0f}, {self.px[1]:.0f}) on {self.source}{extra}{warn}"]
+        lines = [
+            f"Spot {_xyz(self.xyz)} from {self.cam} ({self.px[0]:.0f}, {self.px[1]:.0f}) on {self.source}{extra}{warn}"
+        ]
         lines += [f"  also: {o}" for o in self.others]
         return "\n".join(lines)
 
@@ -337,16 +348,20 @@ class ArmStatus:
         p, y, r = self.angles
         if self.goal <= 0.05:
             if self.holding is None:
-                grip = ("closed, but the fingers stayed about fully open (blocked?)" if self.gripper >= 0.95
-                        else "holding=None (uncertain)")
+                grip = "closed, but the fingers stayed about fully open (blocked?)"
             else:
                 grip = "closed, holding" if self.holding else "closed fully (empty, or something thin)"
         else:
             grip = f"open {self.gripper:.2f}"
-        home = "home" if self.home_dist_m < 0.01 and self.home_turn_deg < 3 else \
-            f"{100 * self.home_dist_m:.0f} cm / {self.home_turn_deg:.0f}° from home"
-        return (f"{self.arm}: {self.point} {_xyz(self.at)} pitch {_deg(p)} yaw {_deg(y)} roll {_deg(r)}  "
-                f"gripper {grip}  ({home})")
+        home = (
+            "home"
+            if self.home_dist_m < 0.01 and self.home_turn_deg < 3
+            else f"{100 * self.home_dist_m:.0f} cm / {self.home_turn_deg:.0f}° from home"
+        )
+        return (
+            f"{self.arm}: {self.point} {_xyz(self.at)} pitch {_deg(p)} yaw {_deg(y)} roll {_deg(r)}  "
+            f"gripper {grip}  ({home})"
+        )
 
     __str__ = __repr__
 
@@ -395,8 +410,10 @@ class CameraInfo:
     k: list[list[float]] | None = None
 
     def __repr__(self) -> str:
-        return (f"Camera {self.name}: {self.width}x{self.height}, focal {self.focal_px:.1f} px, "
-                f"at {_xyz(self.position)}, looking {_xyz([-v[2] for v in self.rotation])}")
+        return (
+            f"Camera {self.name}: {self.width}x{self.height}, focal {self.focal_px:.1f} px, "
+            f"at {_xyz(self.position)}, looking {_xyz([-v[2] for v in self.rotation])}"
+        )
 
     __str__ = __repr__
 
@@ -451,8 +468,10 @@ class TaskInfo:
         if self.step_limit is not None:
             lines.append(f"Budget: {self.step_limit} steps; used {self.step}, {self.steps_left} left")
         for arm, (xyz, ang) in self.start.items():
-            lines.append(f"Start pose {arm}: {self.point} {_xyz(xyz)} pitch {_deg(ang[0])} yaw {_deg(ang[1])} "
-                         f"roll {_deg(ang[2])}")
+            lines.append(
+                f"Start pose {arm}: {self.point} {_xyz(xyz)} pitch {_deg(ang[0])} yaw {_deg(ang[1])} "
+                f"roll {_deg(ang[2])}"
+            )
         return "\n".join(lines)
 
     __str__ = __repr__

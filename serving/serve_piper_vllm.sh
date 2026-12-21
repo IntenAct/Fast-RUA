@@ -15,6 +15,6 @@ export SPEC_METHOD="${SPEC_METHOD:-none}" ENABLE_THINKING=false
 export TEMPERATURE="${TEMPERATURE:-0.35}" TOP_P="${TOP_P:-0.9}"
 export MAX_MODEL_LEN="${MAX_MODEL_LEN:-65536}" MAX_NUM_SEQS="${MAX_NUM_SEQS:-1}"
 export MAX_NUM_BATCHED_TOKENS="${MAX_NUM_BATCHED_TOKENS:-1024}" MAX_IMAGES="${MAX_IMAGES:-20}"
-export MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-2048}" GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.85}"
-if [[ ${piper_enforce_eager:-1} == 1 ]]; then set -- --enforce-eager "$@"; fi
+export MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-8192}" GPU_MEM_UTIL="${GPU_MEM_UTIL:-0.85}"
+if [[ ${PIPER_ENFORCE_EAGER:-${piper_enforce_eager:-1}} == 1 ]]; then set -- --enforce-eager "$@"; fi
 exec bash "$root/serving/serve_vllm.sh" "$@"

@@ -3,13 +3,14 @@
   "api_base": "http://127.0.0.1:48710/v1",
   "api_key_file": "",
   "model": "fast-rua-4b-sft",
+  "stream": false,
   "depth": true,
   "history_reasoning": false,
   "reasoning_effort": "",
   "skills": false,
   "ladder": false,
-  "max_tokens": 2048,
-  "images_max": 18,
-  "images_low": 12,
+  "max_tokens": 8192,
+  "images_max": 20,
+  "images_low": 14,
   "sam3_url": ""
 }

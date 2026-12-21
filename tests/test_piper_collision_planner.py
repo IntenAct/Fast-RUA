@@ -247,3 +247,79 @@ def test_arc_preserves_radius_and_rotates_tool_with_world_axis(planner):
     np.testing.assert_allclose(np.linalg.norm(xyz[:, :2] - center[:2], axis=1), start[0, 3], atol=0.0005)
     np.testing.assert_allclose(poses[-1, :3, :3], rot_z(turn[2]) @ start[:3, :3], atol=1e-4)
     assert np.linalg.norm(np.diff(xyz, axis=0), axis=1).max() / times[1] < 0.0302
+
+
+@pytest.mark.parametrize("pitch,mm", [(87, 1), (80, 4), (75, None)])
+def test_raise_only_to_first_clear_mm_within_limit(planner, pitch, mm):
+    target = homogeneous(rotation_of(pitch, 0, 0), [0.34, 0.309, 0.04])
+    start = (*planner.kin.solve_ik("left", ZERO[:6], target).q, *ZERO[6:])
+    target[2, 3] = planner.config.geometry.table_z + 0.003
+    if mm is None:
+        with pytest.raises(CollisionError, match="left.fingers and site.table"):
+            planner.plan_goto("left", start, target)
+    else:
+        plan = planner.plan_goto("left", start, target)
+        assert plan.raise_m == mm / 1000 and f"{mm} mm higher" in plan.notes[0]
+        assert planner.pose("left", plan.goal)[2, 3] == pytest.approx(target[2, 3] + plan.raise_m, abs=0.0005)
+        planner.checker.check_trajectory(plan.paths[0], planner.limits.acceleration)
+    target[2, 3] = planner.config.geometry.table_z + 0.0009
+    with pytest.raises(ValueError, match="1 mm"):
+        planner.plan_goto("left", start, target, contact=True)
+
+
+def test_near_miss_checks_line_and_keeps_strict_ik_for_home(planner, monkeypatch):
+    target = planner.pose("left", ZERO)
+    target[2, 3] -= 0.01
+    with pytest.raises(IKFailure):
+        planner.plan_goto("left", ZERO, target, adjust=False, suggest=False)
+    plan = planner.plan_goto("left", ZERO, target, path="line")
+    assert plan.kind == "line" and "closest reachable pose" in plan.notes[0]
+    assert 0.0005 < np.linalg.norm(planner.pose("left", plan.goal)[:3, 3] - target[:3, 3]) <= 0.02
+
+    def blocked(path):
+        raise CollisionError("blocked path")
+
+    monkeypatch.setattr(planner, "_check", blocked)
+    with pytest.raises(ValueError, match="blocked path"):
+        planner.plan_goto("left", ZERO, target, contact=True, suggest=False)
+    target[2, 3] -= 0.04
+    with pytest.raises(IKFailure):
+        planner.plan_goto("left", ZERO, target, suggest=False)
+
+
+@pytest.mark.parametrize("contact", [False, True])
+def test_one_mm_paired_grasp_and_lift(planner, contact):
+    points = {"left": (0.367, 0.082), "right": (0.336, -0.162)}
+
+    def pose(side, height):
+        return homogeneous(rotation_of(90, 0, 0), [*points[side], planner.config.geometry.table_z + height])
+
+    q = tuple(v for side in points for v in (*planner.kin.solve_ik(side, ZERO[:6], pose(side, 0.045)).q, 1.0))
+    for height in (0.001, 0.021):
+        for side in points:
+            target = pose(side, height)
+            plan = planner.plan_goto(side, q, target, path="line", gentle=True, contact=contact and height == 0.001)
+            assert plan.raise_m == 0
+            q = plan.goal
+            np.testing.assert_allclose(planner.pose(side, q)[:3, 3], target[:3, 3], atol=1e-6)
+        if height == 0.001:
+            for side in points:
+                q = planner.plan_gripper(side, q, 0.0).goal
+            # The grasp exception must not leak into startup or other strict checks.
+            with pytest.raises(CollisionError):
+                planner.checker.check(q)
+
+
+def test_one_mm_grasp_retains_table_and_workspace_limits(planner):
+    z = planner.config.geometry.table_z
+    start, _ = near_table(planner, z + 0.04)
+    target = homogeneous(rotation_of(90, 0, 0), [0.34, 0.309, z + 0.001])
+    low, _ = near_table(planner, z + 0.00085)
+    with planner.goto_context("left", start, target, False), pytest.raises(CollisionError, match="fingers"):
+        planner.checker.check(low)
+    tilted = homogeneous(rotation_of(75, 0, 0), target[:3, 3])
+    with pytest.raises(CollisionError, match="fingers"):
+        planner.plan_goto("left", start, tilted, path="line")
+    planner.checker.bounds[2, 0] = z + 0.005
+    with pytest.raises(CollisionError, match="workspace Z"):
+        planner.plan_goto("left", start, target, contact=True)
